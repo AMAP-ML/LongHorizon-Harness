@@ -36,6 +36,7 @@ LongHorizon-Harness 将现有 Agent 变成可长期运行的 computer-use 系统
 
 ## ✨ News
 
+- **[2026-12-01]** 我们团队开发了 [WorkX](https://github.com/AMAP-ML/WorkX)，一款高性价比、隐私优先的 AI 助手，可在本地离线处理文档，也可按需调用云端模型。欢迎大家下载试用！
 - **[v0.1.8 · 2026-10-21]** 修复历史任务恢复后审批被拒绝、Manager 路由 Markdown 解析、Claude Code MCP 隔离以及 CLI/DeepSeek 编码问题。新增 `--final-response-timeout`，可为较慢的最终回复单独设置超时。升级说明与当前 Windows 限制见 [release notes](https://github.com/AMAP-ML/LongHorizon-Harness/releases/tag/v0.1.8)。
 - **[v0.1.7 · 2026-08-20]** 任务跑完不再是终点，工作台变成了一场对话：看完回复直接追问，任务会沿用自己已完成的轮次继续跑，而不是从头重新规划。运行中发出的消息会被下一轮立即取用，先停止再继续也不会漏掉。同时新增 `--reasoning-effort` 统一设置各角色的推理强度（也可用 `--manager-reasoning-effort` 等单独覆盖），并转发给支持该能力的后端。对话现在严格按时间顺序展示，而强制中止只在 worker 忽略正常停止时才会出现。
 - **[v0.1.6 · 2026-08-15]** 新增 [OpenCode](https://github.com/anomalyco/opencode) CLI 支持。LongHorizon-Harness 现在可以通过 `--agent opencode` 调用 `opencode run prompt`，并支持按角色划分的读写权限、OpenCode API 端点覆盖、标准化 JSON 结果，以及 CLI/config/doctor 集成。Web 工作台可以为每个角色单独选择 OpenCode Harness 及其模型。
