@@ -9,6 +9,7 @@ import logging
 import os
 import stat as stat_module
 import time
+import uuid
 from dataclasses import asdict, dataclass, field
 import traceback
 from pathlib import Path
@@ -71,7 +72,6 @@ from .auditor_agent import (
 ROLE_VARIANT = "lh_harness_role_managed"
 logger = logging.getLogger(__name__)
 _MAX_SAVED_TRAJECTORY_BYTES = 16 * 1024 * 1024
-_MAX_FAILURE_REPORT_BYTES = 1 * 1024 * 1024
 _MAX_FAILURE_EVENTS_BYTES = 4 * 1024 * 1024
 _MAX_FAILURE_EVENT_RECORDS = 50_000
 
@@ -138,8 +138,11 @@ async def run(*args: Any, **kwargs: Any) -> dict[str, Any]:
     task = str(kwargs.get("task") or "")
     config = kwargs.get("config")
     run_progress = _RunProgress()
+    # A unique per-invocation token, not the pid: a resumed run can reuse the
+    # process (or a pid after restart), so the pid cannot identify a generation.
+    generation = uuid.uuid4().hex
     try:
-        return await _run_impl(*args, _run_progress=run_progress, **kwargs)
+        return await _run_impl(*args, _run_progress=run_progress, _generation=generation, **kwargs)
     except asyncio.CancelledError as exc:
         return _write_terminal_failure(
             config,
@@ -149,6 +152,7 @@ async def run(*args: Any, **kwargs: Any) -> dict[str, Any]:
             exc=exc,
             abort_reason="worker_cancelled",
             progress=run_progress,
+            generation=generation,
         )
     except BaseException as exc:  # worker boundary: persist even non-Exception failures
         # KeyboardInterrupt/SystemExit are intentionally converted to a
@@ -162,6 +166,7 @@ async def run(*args: Any, **kwargs: Any) -> dict[str, Any]:
             exc=exc,
             abort_reason="worker_exception",
             progress=run_progress,
+            generation=generation,
         )
 
 
@@ -184,6 +189,7 @@ async def _run_impl(
     progress: Callable[[str, dict[str, Any]], None] | None = None,
     resume: bool = False,
     _run_progress: _RunProgress | None = None,
+    _generation: str = "",
 ) -> dict[str, Any]:
     """Run the generic LongHorizon-Harness four-role management loop.
 
@@ -996,8 +1002,12 @@ async def _run_impl(
         final_response=gate.final_response,
         failure_reason=gate.failure_reason,
     )
-    _write_local(role_dir / "report.json", json.dumps(final, ensure_ascii=False, indent=2) + "\n")
-    _write_local(log_dir / "report.json", json.dumps(final, ensure_ascii=False, indent=2) + "\n")
+    if _generation:
+        final["report_generation"] = _generation
+    encoded = json.dumps(final, ensure_ascii=False, indent=2) + "\n"
+    # The primary report is authoritative even if a later copy or sync fails.
+    _write_local(log_dir / "report.json", encoded)
+    _write_local(role_dir / "report.json", encoded)
     transcript = format_management_history(rounds, include_empty=True, max_chars=200_000)
     _write_local(role_dir / "orchestration_transcript.txt", transcript)
     _merge_episode_logs(log_dir)
@@ -1634,6 +1644,7 @@ def _write_terminal_failure(
     exc: BaseException,
     abort_reason: str,
     progress: _RunProgress | None = None,
+    generation: str = "",
 ) -> dict[str, Any]:
     """Best-effort local crash report and terminal event for the worker.
 
@@ -1647,19 +1658,15 @@ def _write_terminal_failure(
     role_dir = log_dir / "role_orchestration"
     report_path = log_dir / "report.json"
     role_report_path = role_dir / "report.json"
-    existing: dict[str, Any] = {}
-    existing_text = _read_local_bounded(report_path, _MAX_FAILURE_REPORT_BYTES)
-    if existing_text is not None:
-        try:
-            parsed_existing = json.loads(existing_text)
-            if isinstance(parsed_existing, dict):
-                existing = parsed_existing
-        except json.JSONDecodeError:
-            pass
-    if isinstance(existing, dict) and existing.get("status") in {"complete", "completed", "cancelled", "failed", "blocked", "incomplete"}:
-        # A failure during a post-report remote sync must not erase a valid
-        # local authority.  The supervisor can still use the existing report.
-        return existing
+    if generation:
+        from .supervisor.service import _read_report
+
+        existing = _read_report(report_path)
+        if existing.get("report_generation") == generation and existing.get("status") in (
+            "complete", "completed", "cancelled", "failed", "blocked", "incomplete",
+        ):
+            # A later failure must not replace this invocation's valid primary report.
+            return existing
 
     trace = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
     report: dict[str, Any] = {
@@ -1712,10 +1719,12 @@ def _write_terminal_failure(
                 ),
             }
         )
-    encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+    if generation:
+        report["report_generation"] = generation
+    encoded = (json.dumps(report, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     for target in (report_path, role_report_path):
         try:
-            _atomic_bytes_write(target, encoded.encode("utf-8"))
+            _atomic_bytes_write(target, encoded)
         except OSError:
             pass
     try:
