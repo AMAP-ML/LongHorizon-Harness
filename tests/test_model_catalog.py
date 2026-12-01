@@ -7,6 +7,7 @@ from lh_harness.model_catalog import (
     _discover_codex_models,
     _discover_deepseek_models,
     _normalise_codex_entries,
+    codex_configured_reasoning_effort,
     discover_model_catalog,
 )
 from lh_harness.provider_errors import classify_agent_runtime_failure
@@ -149,3 +150,43 @@ def test_chinese_invalid_api_key_is_classified_as_authentication() -> None:
     assert failure.kind == "authentication"
     assert failure.abort_reason == "provider_authentication"
     assert failure.user_message == f"Provider 登录或凭据无效：{message}"
+
+
+def test_codex_configured_reasoning_effort_reads_only_top_level_toml(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    config = tmp_path / "config.toml"
+
+    # A profile table on line 1 has no leading newline before `[` and must not
+    # be mistaken for a top-level setting.
+    config.write_text(
+        '[profiles.fast]\nmodel_reasoning_effort = "low"\n',
+        encoding="utf-8",
+    )
+    assert codex_configured_reasoning_effort() == ""
+
+    # Indented table headers also scope keys to that table.
+    config.write_text(
+        'model = "gpt-5"\n  [profiles.fast]\nmodel_reasoning_effort = "low"\n',
+        encoding="utf-8",
+    )
+    assert codex_configured_reasoning_effort() == ""
+
+    # Multiline strings containing a line starting with `[` do not start a table.
+    config.write_text(
+        'note = """\n[not a table]\n"""\nmodel_reasoning_effort = "high"\n',
+        encoding="utf-8",
+    )
+    assert codex_configured_reasoning_effort() == "high"
+
+    # Top-level assignment wins while later profile overrides are ignored.
+    config.write_text(
+        'model_reasoning_effort = "xhigh"\n[profiles.fast]\nmodel_reasoning_effort = "low"\n',
+        encoding="utf-8",
+    )
+    assert codex_configured_reasoning_effort() == "xhigh"
+
+    # Invalid TOML degrades to empty string rather than raising.
+    config.write_text("model_reasoning_effort = [\n", encoding="utf-8")
+    assert codex_configured_reasoning_effort() == ""

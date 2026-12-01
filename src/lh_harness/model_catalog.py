@@ -10,9 +10,9 @@ labelled as suggestions rather than verified entitlements.
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
-import re
 import selectors
 import shutil
 import subprocess
@@ -20,6 +20,11 @@ import time
 from pathlib import Path
 from threading import Lock
 from typing import Any
+
+try:
+    tomllib = importlib.import_module("tomllib")
+except ModuleNotFoundError:
+    tomllib = importlib.import_module("tomli")
 
 from .agent_registry import (
     AGENT_SPECS,
@@ -420,11 +425,6 @@ def _codex_cache_path() -> Path:
     return (Path(root).expanduser() if root else Path.home() / ".codex") / "models_cache.json"
 
 
-_CODEX_CONFIG_EFFORT_RE = re.compile(
-    r"^\s*model_reasoning_effort\s*=\s*[\"']([^\"'\n]{1,64})[\"']", re.MULTILINE
-)
-
-
 def codex_configured_reasoning_effort() -> str:
     """Read the effort Codex would apply on its own, for honest UI defaults.
 
@@ -439,14 +439,22 @@ def codex_configured_reasoning_effort() -> str:
     try:
         if not path.is_file() or path.stat().st_size > _MAX_CATALOG_BYTES:
             return ""
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+        with path.open("rb") as handle:
+            raw = handle.read(_MAX_CATALOG_BYTES + 1)
+        if len(raw) > _MAX_CATALOG_BYTES:
+            return ""
+        payload = tomllib.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
         return ""
     # Only the top-level assignment counts; a value under a `[profiles.x]`
     # table applies to that profile, which the harness does not select.
-    head = text.split("\n[", 1)[0]
-    match = _CODEX_CONFIG_EFFORT_RE.search(head)
-    return match.group(1).strip() if match else ""
+    value = payload.get("model_reasoning_effort") if isinstance(payload, dict) else None
+    if not isinstance(value, str):
+        return ""
+    effort = value.strip()
+    if not effort or len(effort) > 64 or "\n" in effort or "\r" in effort:
+        return ""
+    return effort
 
 
 def _read_json_object(path: Path) -> dict[str, Any]:
