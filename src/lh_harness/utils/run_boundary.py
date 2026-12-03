@@ -236,3 +236,26 @@ def safe_run_control(
     if run is None or Path(run_dir).resolve(strict=False) != run:
         return None
     return _safe_child(root, run, "control", allow_missing=allow_missing)
+
+
+def resolve_run_id(log_dir: str | Path) -> str:
+    """Return the run identity persisted in *log_dir*, or ``""``.
+
+    The worker writes ``run_id.txt`` next to its events so a standalone reader
+    (``lh-harness web --log-dir``) validates event ids against the same
+    identity the writer used. Logs written before that file existed return an
+    empty string so callers keep their historical path-derived fallback.
+    """
+
+    # Import locally: supervisor.service also uses this module for run paths.
+    from ..supervisor.control_bus import _read_metadata_bytes
+
+    path = Path(log_dir).expanduser() / "run_id.txt"
+    try:
+        raw = _read_metadata_bytes(path, max_bytes=1024)
+        if raw is None:
+            return ""
+        name = raw.decode("utf-8").removesuffix("\n").removesuffix("\r")
+        return _component_name(name) or ""
+    except (OSError, UnicodeDecodeError):
+        return ""
