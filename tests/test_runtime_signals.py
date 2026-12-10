@@ -46,3 +46,21 @@ def test_top_level_turn_failed_event_is_a_hard_runtime_failure() -> None:
 
     assert hard_signal_labels(signals) == ["AGENT_TURN_FAILED"]
     assert "model access denied" in signals[0]["evidence"]
+
+
+def test_codex_turn_failed_string_error_is_kept_in_tool_output() -> None:
+    """A `turn.failed` error may be a plain string, not always a dict.
+
+    `runtime_event_view` and `_codex_trajectory` already read a string error;
+    `tool_output_view` must preserve the provider's message too, otherwise a
+    terminal provider failure is reported as a generic "codex turn failed" and
+    the operator loses the actual cause.
+    """
+    from lh_harness.agent_logs import tool_output_view
+
+    log = _jsonl(
+        {"type": "thread.started", "thread_id": "thread-1"},
+        {"type": "turn.failed", "error": "provider is unavailable"},
+    )
+
+    assert "provider is unavailable" in tool_output_view(log)

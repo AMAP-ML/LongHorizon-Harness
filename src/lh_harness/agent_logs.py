@@ -281,7 +281,7 @@ def _codex_tool_output(record: dict[str, Any]) -> list[str]:
     record_type = record.get("type")
     if record_type == "turn.failed":
         error = record.get("error")
-        message = error.get("message") if isinstance(error, dict) else None
+        message = error.get("message") if isinstance(error, dict) else error
         return [f"{TURN_FAILED_SIGNAL}: {message or 'codex turn failed'}"]
     if record_type == "error":
         message = record.get("message")
