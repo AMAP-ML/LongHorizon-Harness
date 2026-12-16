@@ -159,6 +159,34 @@ def test_free_position_still_refuses_real_value_after_placeholder(clean_secret_e
     assert cli._span_is_innocuous(plain) is False
 
 
+# --- F1 fence (op2 review ovf-review-lhh273-20261216): a bare reference is
+# a closed name set, so nothing can glue onto it ---------------------------------
+
+
+@pytest.mark.parametrize("ref", ["$GH_TOKEN", "$GITHUB_TOKEN", "$TOKEN"])
+@pytest.mark.parametrize("shape", ["ghp", "hex"])
+def test_bare_reference_glued_to_a_real_value_is_masked(clean_secret_env, ref, shape) -> None:
+    # Before the closed name set the bare branch had no terminator, so
+    # ``$TOKEN<value>`` read as ONE reference and a real value leaked unmasked.
+    value = SYN if shape == "ghp" else ("f" * 32)
+    url = f"https://x-access-token:{ref}{value}@github.com/org/repo.git"
+    out = mask_credentials(f"git push {url} upstream")
+    assert value not in out, "a real value glued after a bare reference leaked"
+    assert GH_TOKEN_MARKER in out or "[REDACTED" in out
+
+
+def test_bare_reference_glued_to_a_real_value_is_refused_at_free_position(clean_secret_env) -> None:
+    crafted = "https://x-access-token:$TOKEN" + SYN + "@github.com/org/repo.git"
+    assert cli._span_is_innocuous(crafted) is False
+
+
+def test_bare_reference_glued_to_a_real_value_is_refused_when_held(clean_secret_env) -> None:
+    # held by the worker: rule (a) masks the whole unit and adoption must refuse
+    clean_secret_env("GH_TOKEN", SYN)
+    crafted = "https://x-access-token:$TOKEN" + SYN + "@github.com/org/repo.git"
+    assert SYN not in mask_credentials(crafted)
+
+
 # --- end to end: the worker adopts its own reservation -----------------------
 
 

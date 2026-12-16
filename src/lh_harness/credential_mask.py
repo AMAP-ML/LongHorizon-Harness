@@ -71,7 +71,8 @@ _GITHUB_PAT_RE = re.compile(r"(?<![\w])github_pat_[A-Za-z0-9_]{20,}")
 # value that is exactly one shell reference (``${VAR}`` or ``$VAR``) run up
 # to the ``@``; any further characters make it a value again, masked as a
 # unit.  The bare-token rules are unchanged.
-_SHELL_REFERENCE = r"\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*"
+_SHELL_REFERENCE = (r"\$\{[A-Za-z_][A-Za-z0-9_]*\}"
+                   r"|\$(?:GH_TOKEN|GITHUB_TOKEN|GITHUB_PAT|GHP_TOKEN|TOKEN)")
 _X_ACCESS_TOKEN_URL_RE = re.compile(
     r"(https://x-access-token:)(?!(?:%s)@)([^\s/@]{8,})(@)" % _SHELL_REFERENCE
 )
