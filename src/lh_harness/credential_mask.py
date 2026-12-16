@@ -61,7 +61,21 @@ _GH_TOKEN_RE = re.compile(r"(?<![\w])gh[pousr]_[A-Za-z0-9]{20,}")
 _GITHUB_PAT_RE = re.compile(r"(?<![\w])github_pat_[A-Za-z0-9_]{20,}")
 # https://x-access-token:<value>@host/... -- value runs to the next ``@`` and
 # holds no whitespace, so the URL skeleton (scheme, user, host, path) survives.
-_X_ACCESS_TOKEN_URL_RE = re.compile(r"(https://x-access-token:)([^\s/@]{8,})(@)")
+# A ``${VAR}`` / ``$VAR`` shell reference is a PLACEHOLDER, not a value: a
+# task text that says ``git push https://x-access-token:${GH_TOKEN}@...``
+# names the credential the node holds, it does not carry one.  Masking it
+# wrote ``[REDACTED:GH_TOKEN]`` into the reservation while the worker (rule
+# (a) only, marker literal when it holds the variable) kept ``${GH_TOKEN}``,
+# so a supervised worker never matched its own reservation and exited 2
+# before any agent turn (easybutt0n-207).  The look-ahead exempts ONLY a
+# value that is exactly one shell reference (``${VAR}`` or ``$VAR``) run up
+# to the ``@``; any further characters make it a value again, masked as a
+# unit.  The bare-token rules are unchanged.
+_SHELL_REFERENCE = (r"\$\{[A-Za-z_][A-Za-z0-9_]*\}"
+                   r"|\$(?:GH_TOKEN|GITHUB_TOKEN|GITHUB_PAT|GHP_TOKEN|TOKEN)")
+_X_ACCESS_TOKEN_URL_RE = re.compile(
+    r"(https://x-access-token:)(?!(?:%s)@)([^\s/@]{8,})(@)" % _SHELL_REFERENCE
+)
 
 
 def _held_secret_values() -> list[tuple[str, str]]:
