@@ -520,6 +520,33 @@ Deploy note for node operators: place the gateway key in `/home/harness/.lh-harn
 
 Changes to `/home/harness/.lh-harness-secrets.env` (including the `LH_HARNESS_FLEET_*` variables) only take effect after a service restart — systemd reads `EnvironmentFile` once at process start.
 
+#### Role isolation: a separate gateway key and OS user per role (opt-in)
+
+By default every role shares one gateway key and runs as the harness's OS user, so an executor with a shell can read anything the harness can, including the auditor's MCP config. Two settings let an embedding application make sure an executor cannot act as the auditor. Both are off by default; with neither set, behaviour is unchanged.
+
+| Setting | Default | Effect |
+|---|---|---|
+| `LH_HARNESS_MCP_GATEWAY_KEY_<ROLE>` | unset (the shared `LH_HARNESS_MCP_GATEWAY_KEY` is used) | The gateway key for one role. `<ROLE>` is `AUDITOR`, `EXECUTOR` or `MANAGER`, or an internal role name such as `CLI_AUDITOR` (the more specific name wins). It is rendered only into that role's MCP config (Codex references it by variable name), and every `LH_HARNESS_MCP_GATEWAY_KEY_*` variable is removed from every other role's child environment. An embedding application can give the auditor its own key, so the gateway can tell auditor calls apart. |
+| `LH_HARNESS_EXECUTOR_USER` | unset (agents run as the harness user) | A user name or uid. The roles that can write the workspace (`cli_executor`, `gui_executor`, and any role that is not the manager, the final-response writer or an auditor) start as that user, with `HOME` set to its home directory. |
+
+With `LH_HARNESS_EXECUTOR_USER` set, the worker:
+
+- hands the workspace to that user before each executor episode, so it stays writable by the executor and readable by the auditor, and lists it as a git `safe.directory` for the harness's and the auditor's git;
+- has the executor user write its own prompt and its own MCP config into `~<user>/.lh-harness-executor/<run_id>/`, removed at run end;
+- gives the executor an environment without the web token, the caller secrets, the auditor's GitHub token, the fleet and database credentials or any other role's gateway key;
+- sets the run directory, the runs root and the state root to mode `0700`, and checks, as the executor user, that it can read none of them;
+- kills every process owned by that user, not only the agent's process group, before every manager, auditor and final-response episode, on stop and abort, and at run end. A process the executor detached with `setsid` therefore does not outlive its episode.
+
+Requirements, checked at worker start (the run fails with a clear error if one is not met):
+
+- Linux, with the harness able to switch users: it needs `CAP_SETUID` and `CAP_SETGID`, for example running as root in a user-namespaced container. Run the container with an init process (`docker run --init`) so killed processes are reaped.
+- A dedicated user that is not root and not the harness's own user, with an existing home directory it owns. The user must serve one worker at a time: the sweep kills all of its processes, and a lock under the state root refuses a second worker that names the same user.
+- The workspace outside the runs root and the state root (pass `--runs-root` explicitly; the default `./.lh-harness/runs` sits inside the launch directory), and every parent of the workspace traversable by the executor user.
+- The agent CLIs installed where the executor user can run them (for example `/usr/local/bin`), not under the harness user's home.
+- Git calls made by the long-running service process (not the worker) do not get the `safe.directory` entry; if the service inspects workspaces, add it to the system git configuration.
+
+The auditor still runs as the harness user. It reads the workspace the executor wrote, so anything the auditor executes from it (tests, scripts, repository-local git configuration) runs with the auditor's rights; keep the auditor's own tools read-only.
+
 ### Dashboard commands
 
 ```bash

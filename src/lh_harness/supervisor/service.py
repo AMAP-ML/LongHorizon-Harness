@@ -1686,6 +1686,7 @@ class RunSupervisor:
                 os.kill(pid, sig)
             else:
                 os.killpg(pgid, sig)
+            _sweep_executor_user_after_signal()
         except ProcessLookupError:
             return reconcile_unavailable("worker is no longer running")
         except PermissionError:
@@ -3340,6 +3341,7 @@ class RunSupervisor:
                     os.kill(owner_pid, sig)
                 else:
                     os.killpg(pgid, sig)
+                _sweep_executor_user_after_signal()
             except ProcessLookupError:
                 # The signal raced with process exit.  Do not leave a durable
                 # ``stopping`` state behind: reconcile from the final report,
@@ -3863,3 +3865,19 @@ class RunSupervisor:
 
     def command_receipt(self, run_id: str, command_id: str) -> dict[str, Any] | None:
         return self._bus(run_id).receipt_for(command_id)
+
+
+def _sweep_executor_user_after_signal() -> None:
+    """After a stop/abort signal, sweep the executor user (opt-in; never raises).
+
+    A worker killed with SIGKILL cannot sweep for itself, and a process its
+    executor detached with ``setsid`` is outside the signalled group.  The
+    sweep waits until the worker has released the executor-user lock, so it
+    never touches the executor of a worker that is still running.
+    """
+    try:
+        from ..role_isolation import sweep_after_worker_exit
+
+        sweep_after_worker_exit()
+    except Exception:  # noqa: BLE001 - a stop request must not fail on this
+        pass

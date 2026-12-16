@@ -1,0 +1,483 @@
+"""Per-role gateway keys and executor-user isolation: unit tests (any platform).
+
+Every key below is a synthetic placeholder assembled at runtime; none is a
+real credential.  The Linux-only, root-only proof that an executor-user shell
+cannot read the auditor's secrets lives in ``test_role_isolation_linux.py``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from lh_harness import role_isolation
+from lh_harness.adapters.claude_code import ClaudeCodeAdapter
+from lh_harness.adapters.cli_agent import CommandAgentAdapter
+from lh_harness.adapters.codex import CodexAdapter
+from lh_harness.experience.redact import SECRET_ENV_VAR_NAMES, redact_text
+from lh_harness.mcp_profiles import (
+    GATEWAY_KEY_ENV,
+    _gateway_key,
+    foreign_gateway_key_env_names,
+    gateway_configured,
+    gateway_key_env_name,
+    render_mcp_config,
+    resolve_profile,
+    role_gateway_key_env_names,
+    scrub_foreign_gateway_keys,
+)
+from lh_harness.settings_store import CATALOG_BY_NAME
+from lh_harness.types import EpisodeBudget, ExecResult
+from lh_harness.utils import process_group
+
+ALL_ROLES = (
+    "manager",
+    "gui_executor",
+    "cli_executor",
+    "gui_auditor",
+    "cli_auditor",
+    "auditor_format_repair",
+    "final_response",
+)
+
+
+def _dummy(label: str) -> str:
+    # Synthetic, recognisable, and never shaped like a real token.
+    return "-".join(("dummy", label, "placeholder", "value"))
+
+
+SHARED = _dummy("shared")
+AUDITOR = _dummy("auditor")
+EXECUTOR = _dummy("executor")
+MANAGER = _dummy("manager")
+CLI_AUDITOR = _dummy("cliauditor")
+
+
+@pytest.fixture
+def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in list(os.environ):
+        if name.startswith(GATEWAY_KEY_ENV) or name.startswith("LH_HARNESS_WEB_DEFAULT"):
+            monkeypatch.delenv(name, raising=False)
+    for name in (
+        "LH_HARNESS_MCP_GATEWAY_URL",
+        "LH_HARNESS_MCP_GATEWAY_HEADERS_JSON",
+        "LH_HARNESS_CLAUDECODE_MCP_CONFIG",
+        "LH_HARNESS_CODEX_MCP_CONFIG",
+        role_isolation.EXECUTOR_USER_ENV,
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(role_isolation, "_ACTIVE", None)
+
+
+@pytest.fixture
+def role_keys(clean_env, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(GATEWAY_KEY_ENV, SHARED)
+    monkeypatch.setenv(f"{GATEWAY_KEY_ENV}_AUDITOR", AUDITOR)
+    monkeypatch.setenv(f"{GATEWAY_KEY_ENV}_EXECUTOR", EXECUTOR)
+    monkeypatch.setenv(f"{GATEWAY_KEY_ENV}_MANAGER", MANAGER)
+
+
+# ---------------------------------------------------------------------------
+# Key routing
+# ---------------------------------------------------------------------------
+
+
+def test_role_key_names_most_specific_first() -> None:
+    assert role_gateway_key_env_names("cli_auditor") == (
+        f"{GATEWAY_KEY_ENV}_CLI_AUDITOR",
+        f"{GATEWAY_KEY_ENV}_AUDITOR",
+    )
+    assert role_gateway_key_env_names("auditor_format_repair")[-1] == f"{GATEWAY_KEY_ENV}_AUDITOR"
+    assert role_gateway_key_env_names("gui_executor")[-1] == f"{GATEWAY_KEY_ENV}_EXECUTOR"
+    assert role_gateway_key_env_names("final_response")[-1] == f"{GATEWAY_KEY_ENV}_MANAGER"
+    assert role_gateway_key_env_names("manager") == (f"{GATEWAY_KEY_ENV}_MANAGER",)
+    assert role_gateway_key_env_names(None) == ()
+
+
+def test_shared_key_only_is_unchanged_default(clean_env, monkeypatch) -> None:
+    monkeypatch.setenv(GATEWAY_KEY_ENV, SHARED)
+    for role in ALL_ROLES:
+        assert _gateway_key(role) == SHARED
+        assert gateway_key_env_name(role) == GATEWAY_KEY_ENV
+    assert _gateway_key() == SHARED
+
+
+def test_role_key_overrides_shared_for_that_role_only(role_keys) -> None:
+    assert _gateway_key("cli_auditor") == AUDITOR
+    assert _gateway_key("gui_auditor") == AUDITOR
+    assert _gateway_key("auditor_format_repair") == AUDITOR
+    assert _gateway_key("cli_executor") == EXECUTOR
+    assert _gateway_key("manager") == MANAGER
+    assert _gateway_key() == SHARED
+
+
+def test_internal_role_key_beats_public_role_key(role_keys, monkeypatch) -> None:
+    monkeypatch.setenv(f"{GATEWAY_KEY_ENV}_CLI_AUDITOR", CLI_AUDITOR)
+    assert _gateway_key("cli_auditor") == CLI_AUDITOR
+    assert _gateway_key("gui_auditor") == AUDITOR
+
+
+def test_role_key_alone_configures_gateway_for_that_role(clean_env, monkeypatch) -> None:
+    monkeypatch.setenv(f"{GATEWAY_KEY_ENV}_AUDITOR", AUDITOR)
+    assert gateway_configured("cli_auditor")
+    assert not gateway_configured("cli_executor")
+    assert not gateway_configured()
+
+
+@pytest.mark.parametrize("role", ALL_ROLES)
+def test_rendered_config_carries_only_the_roles_own_key(role_keys, tmp_path: Path, role: str) -> None:
+    profile = resolve_profile(role, run_profile="default" if "auditor" not in role else "audit")
+    path = render_mcp_config(profile, run_id="r1", role=role, run_dir=tmp_path, session_id="s")
+    assert path is not None
+    text = path.read_text(encoding="utf-8")
+    own = _gateway_key(role)
+    assert f"Bearer {own}" in text
+    for other in {SHARED, AUDITOR, EXECUTOR, MANAGER} - {own}:
+        assert other not in text, f"{role} config leaks another role's key"
+
+
+def test_auditor_key_never_in_any_other_roles_config(role_keys, tmp_path: Path) -> None:
+    for role in ALL_ROLES:
+        if "auditor" in role:
+            continue
+        profile = resolve_profile(role, run_profile="default")
+        path = render_mcp_config(profile, run_id="r1", role=role, run_dir=tmp_path, session_id="s")
+        assert AUDITOR not in path.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Environment scrubbing
+# ---------------------------------------------------------------------------
+
+
+def _env_with_all_keys() -> dict[str, str]:
+    return {
+        "PATH": "/usr/bin",
+        GATEWAY_KEY_ENV: SHARED,
+        f"{GATEWAY_KEY_ENV}_AUDITOR": AUDITOR,
+        f"{GATEWAY_KEY_ENV}_CLI_AUDITOR": CLI_AUDITOR,
+        f"{GATEWAY_KEY_ENV}_EXECUTOR": EXECUTOR,
+        f"{GATEWAY_KEY_ENV}_MANAGER": MANAGER,
+    }
+
+
+@pytest.mark.parametrize("role", ALL_ROLES)
+def test_scrub_keeps_only_own_role_keys(role: str) -> None:
+    env = scrub_foreign_gateway_keys(_env_with_all_keys(), role)
+    own = set(role_gateway_key_env_names(role))
+    for name in env:
+        if name.startswith(GATEWAY_KEY_ENV + "_"):
+            assert name in own, f"{role} child env keeps {name}"
+    assert env[GATEWAY_KEY_ENV] == SHARED
+    assert env["PATH"] == "/usr/bin"
+
+
+def test_executor_never_sees_any_auditor_key() -> None:
+    for role in ("cli_executor", "gui_executor"):
+        env = scrub_foreign_gateway_keys(_env_with_all_keys(), role)
+        assert AUDITOR not in env.values()
+        assert CLI_AUDITOR not in env.values()
+
+
+def test_scrub_without_role_drops_every_role_key() -> None:
+    env = scrub_foreign_gateway_keys(_env_with_all_keys(), None)
+    assert sorted(k for k in env if k.startswith(GATEWAY_KEY_ENV)) == [GATEWAY_KEY_ENV]
+
+
+def test_executor_child_env_drops_harness_credentials() -> None:
+    source = {
+        **_env_with_all_keys(),
+        "LH_HARNESS_WEB_TOKEN": _dummy("web"),
+        "LH_HARNESS_CALLER_OVERSEER_SECRET": _dummy("caller"),
+        "LH_HARNESS_AUDITOR_GITHUB_TOKEN": _dummy("auditor-gh"),
+        "LH_HARNESS_FLEET_KEY": _dummy("fleet"),
+        "LH_HARNESS_SETTINGS_KEY": _dummy("settings"),
+        "GH_TOKEN": _dummy("executor-gh"),
+        "ANTHROPIC_API_KEY": _dummy("model"),
+        "HOME": "/root",
+        "TMPDIR": "/harness/scratch",
+    }
+    env = role_isolation.executor_child_env(
+        "cli_executor", source, home="/home/exec", user="exec", tmp_dir="/home/exec/t"
+    )
+    for name in (
+        "LH_HARNESS_WEB_TOKEN",
+        "LH_HARNESS_CALLER_OVERSEER_SECRET",
+        "LH_HARNESS_AUDITOR_GITHUB_TOKEN",
+        "LH_HARNESS_FLEET_KEY",
+        "LH_HARNESS_SETTINGS_KEY",
+        f"{GATEWAY_KEY_ENV}_AUDITOR",
+        f"{GATEWAY_KEY_ENV}_CLI_AUDITOR",
+        f"{GATEWAY_KEY_ENV}_MANAGER",
+    ):
+        assert name not in env
+    # What the executor legitimately uses stays.
+    assert env["GH_TOKEN"] == source["GH_TOKEN"]
+    assert env["ANTHROPIC_API_KEY"] == source["ANTHROPIC_API_KEY"]
+    assert env[f"{GATEWAY_KEY_ENV}_EXECUTOR"] == EXECUTOR
+    assert env["HOME"] == "/home/exec"
+    assert env["USER"] == env["LOGNAME"] == "exec"
+    assert env["TMPDIR"] == env["TMP"] == env["TEMP"] == "/home/exec/t"
+
+
+class _RecordingEnv:
+    """An Environment whose exec records its keyword arguments."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+
+    async def exec(self, command, timeout=30, tee_path=None, no_output_stall_seconds=None,
+                   child_env=None, run_as=None):
+        self.calls.append((command, {"child_env": child_env, "run_as": run_as}))
+        return ExecResult(stdout="", stderr="", exit_code=0, duration_ms=1)
+
+    async def upload(self, local_path, remote_path):
+        Path(remote_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(remote_path).write_bytes(Path(local_path).read_bytes())
+
+    @property
+    def staging_dir(self):
+        return Path(os.environ.get("LH_TEST_STAGING", "."))
+
+
+def _run_adapter_episode(tmp_path: Path, role: str) -> dict:
+    adapter = CommandAgentAdapter(
+        command_template="true < {prompt_path}",
+        prompt_dir=str(tmp_path / "prompts"),
+        workspace_path=str(tmp_path),
+    )
+    adapter.role = role
+    env = _RecordingEnv()
+    os.environ["LH_TEST_STAGING"] = str(tmp_path / "staging")
+    try:
+        asyncio.run(adapter.run_episode("hi", env, EpisodeBudget(max_duration_seconds=5)))
+    finally:
+        os.environ.pop("LH_TEST_STAGING", None)
+    return env.calls[-1][1]
+
+
+def test_episode_child_env_unchanged_without_role_keys(clean_env, monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv(GATEWAY_KEY_ENV, SHARED)
+    kwargs = _run_adapter_episode(tmp_path, "cli_executor")
+    # Default behaviour: no explicit child env; the environment copies os.environ.
+    assert kwargs["child_env"] is None
+    assert kwargs["run_as"] is None
+
+
+@pytest.mark.parametrize("role", ["cli_executor", "gui_executor", "manager", "final_response"])
+def test_episode_child_env_drops_other_roles_keys(role_keys, tmp_path, role) -> None:
+    kwargs = _run_adapter_episode(tmp_path, role)
+    child_env = kwargs["child_env"]
+    assert child_env is not None
+    assert f"{GATEWAY_KEY_ENV}_AUDITOR" not in child_env
+    assert AUDITOR not in child_env.values()
+    assert child_env[GATEWAY_KEY_ENV] == SHARED
+
+
+def test_codex_references_the_roles_own_key_variable(role_keys, monkeypatch, tmp_path) -> None:
+    import lh_harness.adapters.codex as codex_module
+
+    monkeypatch.setattr(codex_module, "resolve_codex_binary", lambda: "codex")
+    executor = CodexAdapter(model=None, gateway_mcp_servers=("graphify",), role="cli_executor")
+    auditor = CodexAdapter(model=None, gateway_mcp_servers=("graphify",), role="cli_auditor")
+    legacy = CodexAdapter(model=None, gateway_mcp_servers=("graphify",))
+    assert f'bearer_token_env_var = "{GATEWAY_KEY_ENV}_EXECUTOR"' in executor.command_template
+    assert f"{GATEWAY_KEY_ENV}_AUDITOR" not in executor.command_template
+    assert f'bearer_token_env_var = "{GATEWAY_KEY_ENV}_AUDITOR"' in auditor.command_template
+    assert f'bearer_token_env_var = "{GATEWAY_KEY_ENV}"' in legacy.command_template
+    for adapter in (executor, auditor, legacy):
+        for value in (SHARED, AUDITOR, EXECUTOR, MANAGER):
+            assert value not in adapter.command_template
+
+
+def test_claude_role_configs_hold_only_their_own_key(role_keys, tmp_path) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    for role in ("cli_executor", "cli_auditor"):
+        ClaudeCodeAdapter(role=role, run_id="r1", run_dir=str(run_dir))
+    executor_cfg = (run_dir / "harness" / "mcp" / "cli_executor.mcp.json").read_text(encoding="utf-8")
+    auditor_cfg = (run_dir / "harness" / "mcp" / "cli_auditor.mcp.json").read_text(encoding="utf-8")
+    assert AUDITOR not in executor_cfg and EXECUTOR in executor_cfg
+    assert EXECUTOR not in auditor_cfg and AUDITOR in auditor_cfg
+
+
+# ---------------------------------------------------------------------------
+# Redaction and settings
+# ---------------------------------------------------------------------------
+
+
+def test_role_key_names_are_redacted() -> None:
+    for suffix in ("AUDITOR", "EXECUTOR", "MANAGER", "CLI_AUDITOR", "GUI_EXECUTOR"):
+        name = f"{GATEWAY_KEY_ENV}_{suffix}"
+        assert name in SECRET_ENV_VAR_NAMES
+        value = _dummy(suffix.lower())
+        assert value not in redact_text(f"{name}={value}")
+
+
+def test_settings_catalog_lists_the_new_settings() -> None:
+    for suffix in ("AUDITOR", "EXECUTOR", "MANAGER"):
+        spec = CATALOG_BY_NAME[f"{GATEWAY_KEY_ENV}_{suffix}"]
+        assert spec.secret and spec.kind == "credential"
+    assert not CATALOG_BY_NAME[role_isolation.EXECUTOR_USER_ENV].secret
+
+
+# ---------------------------------------------------------------------------
+# Executor-user isolation: configuration surface
+# ---------------------------------------------------------------------------
+
+
+def test_writer_roles() -> None:
+    assert role_isolation.is_workspace_writer_role("cli_executor")
+    assert role_isolation.is_workspace_writer_role("gui_executor")
+    # Unknown roles are writers: the safe direction.
+    assert role_isolation.is_workspace_writer_role("some_new_role")
+    for role in ("manager", "final_response", "gui_auditor", "cli_auditor", "auditor_format_repair"):
+        assert not role_isolation.is_workspace_writer_role(role)
+    assert not role_isolation.is_workspace_writer_role(None)
+
+
+def test_unset_executor_user_is_inactive(clean_env) -> None:
+    assert role_isolation.configured_executor_user() is None
+    assert role_isolation.current() is None
+    assert role_isolation.activate(run_id="r", workspace=".", private_paths=()) is None
+
+
+def test_current_fails_closed_when_set_but_not_activated(clean_env, monkeypatch) -> None:
+    monkeypatch.setenv(role_isolation.EXECUTOR_USER_ENV, "someone")
+    with pytest.raises(role_isolation.ExecutorIsolationError, match="not activated"):
+        role_isolation.current()
+
+
+def test_activate_refuses_non_linux(clean_env, monkeypatch) -> None:
+    monkeypatch.setenv(role_isolation.EXECUTOR_USER_ENV, "someone")
+    monkeypatch.setattr(role_isolation.sys, "platform", "win32")
+    with pytest.raises(role_isolation.ExecutorIsolationError, match="Linux only"):
+        role_isolation.activate(run_id="r", workspace=".", private_paths=())
+
+
+def test_episode_refuses_to_run_when_set_but_not_activated(clean_env, monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv(role_isolation.EXECUTOR_USER_ENV, "someone")
+    with pytest.raises(role_isolation.ExecutorIsolationError):
+        _run_adapter_episode(tmp_path, "cli_executor")
+
+
+def test_git_safe_directory_appends_after_existing_entries() -> None:
+    base = {"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "a", "GIT_CONFIG_VALUE_0": "",
+            "GIT_CONFIG_KEY_1": "b", "GIT_CONFIG_VALUE_1": "", "SSH_AUTH_SOCK": None}
+    out = role_isolation.git_safe_directory_overrides(base, ["/ws"])
+    assert out["GIT_CONFIG_COUNT"] == "3"
+    assert out["GIT_CONFIG_KEY_2"] == "safe.directory"
+    assert out["GIT_CONFIG_VALUE_2"] == "/ws"
+    assert out["SSH_AUTH_SOCK"] is None
+    assert base["GIT_CONFIG_COUNT"] == "2"
+
+
+class _FakeIsolation:
+    """Stands in for an activated isolation in adapter-construction tests."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.workspace = tmp_path / "ws"
+        self.executor_run_dir = tmp_path / "exec-home" / "run"
+        self.identity = role_isolation.ExecutorIdentity("exec", 4242, 4242, (), str(tmp_path / "exec-home"))
+        self.writes: list[tuple[str, bytes]] = []
+        self.sweeps = 0
+        self.prepared = 0
+
+    def executor_path(self, *parts: str) -> str:
+        return str(self.executor_run_dir.joinpath(*parts))
+
+    def write_as_executor(self, path: str, data: bytes, *, mode: int = 0o600) -> None:
+        self.writes.append((path, data))
+
+    def child_env(self, role, source=None):
+        return role_isolation.executor_child_env(
+            role, os.environ, home=self.identity.home, user="exec", tmp_dir=self.executor_path("tmp")
+        )
+
+    def sweep(self) -> int:
+        self.sweeps += 1
+        return 0
+
+    def prepare_executor_episode(self) -> None:
+        self.prepared += 1
+
+
+def test_active_isolation_routes_roles(role_keys, monkeypatch, tmp_path) -> None:
+    fake = _FakeIsolation(tmp_path)
+    monkeypatch.setattr(role_isolation, "_ACTIVE", fake)
+    monkeypatch.setenv("LH_HARNESS_WEB_TOKEN", _dummy("web"))
+
+    executor_kwargs = _run_adapter_episode(tmp_path, "cli_executor")
+    assert fake.prepared == 1
+    assert executor_kwargs["run_as"] is fake.identity
+    child_env = executor_kwargs["child_env"]
+    assert "LH_HARNESS_WEB_TOKEN" not in child_env
+    assert f"{GATEWAY_KEY_ENV}_AUDITOR" not in child_env
+    assert child_env["HOME"] == fake.identity.home
+    # The executor's prompt is written by the executor user into its own dir.
+    assert fake.writes and fake.writes[-1][0].startswith(str(fake.executor_run_dir))
+
+    auditor_kwargs = _run_adapter_episode(tmp_path, "cli_auditor")
+    assert fake.sweeps == 1, "the executor user must be swept before an auditor episode"
+    assert auditor_kwargs["run_as"] is None
+
+
+def test_active_isolation_claude_paths(role_keys, monkeypatch, tmp_path) -> None:
+    fake = _FakeIsolation(tmp_path)
+    monkeypatch.setattr(role_isolation, "_ACTIVE", fake)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    executor = ClaudeCodeAdapter(role="cli_executor", run_id="r1", run_dir=str(run_dir))
+    auditor = ClaudeCodeAdapter(role="cli_auditor", run_id="r1", run_dir=str(run_dir))
+    # The executor reads a copy in its own directory, never the run directory.
+    assert fake.executor_path("mcp", "cli_executor.mcp.json") in executor.command_template
+    assert str(run_dir) not in executor.command_template
+    asyncio.run(executor.prepare_executor_files(fake))
+    path, data = fake.writes[-1]
+    assert path == fake.executor_path("mcp", "cli_executor.mcp.json")
+    assert EXECUTOR.encode() in data and AUDITOR.encode() not in data
+    # The auditor keeps its run-directory config and accepts the executor's workspace.
+    assert str(run_dir / "harness" / "mcp" / "cli_auditor.mcp.json") in auditor.command_template
+    assert "safe.directory" in auditor.command_template
+    assert str(fake.workspace) in auditor.command_template
+
+
+def test_exit_sweeps_run_after_tracked_groups(monkeypatch) -> None:
+    calls: list[str] = []
+
+    def sweep() -> None:
+        calls.append("swept")
+
+    def broken() -> None:
+        raise RuntimeError("boom")
+
+    process_group.register_exit_sweep(broken)
+    process_group.register_exit_sweep(sweep)
+    try:
+        process_group.kill_all_tracked()
+    finally:
+        process_group.unregister_exit_sweep(broken)
+        process_group.unregister_exit_sweep(sweep)
+    assert calls == ["swept"]
+
+
+def test_kill_user_processes_refuses_root_and_self() -> None:
+    for uid in {0, getattr(os, "geteuid", lambda: 0)()}:
+        identity = role_isolation.ExecutorIdentity("x", uid, uid, (), "/")
+        with pytest.raises(role_isolation.ExecutorIsolationError):
+            role_isolation.kill_user_processes(identity)
+
+
+def test_settings_json_is_parseable_for_mcp_config(role_keys, tmp_path) -> None:
+    profile = resolve_profile("cli_auditor", run_profile="audit")
+    path = render_mcp_config(profile, run_id="r", role="cli_auditor", run_dir=tmp_path, session_id="s")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["mcpServers"]["cognizioware"]["headers"]["Authorization"] == f"Bearer {AUDITOR}"
+    assert foreign_gateway_key_env_names("cli_auditor", _env_with_all_keys()) == (
+        f"{GATEWAY_KEY_ENV}_EXECUTOR",
+        f"{GATEWAY_KEY_ENV}_MANAGER",
+    )

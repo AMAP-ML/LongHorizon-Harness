@@ -25,6 +25,24 @@ import time
 _lock = threading.Lock()
 _tracked: set[int] = set()
 _installed = False
+# Extra sweeps run whenever the tracked groups are killed (signal, atexit).
+# Executor-user isolation registers one: a process the executor detached
+# with ``setsid`` is outside every tracked group.
+_exit_sweeps: list = []
+
+
+def register_exit_sweep(callback) -> None:
+    """Run ``callback()`` (best effort) after the tracked groups are killed."""
+    _install_handlers()
+    with _lock:
+        if callback not in _exit_sweeps:
+            _exit_sweeps.append(callback)
+
+
+def unregister_exit_sweep(callback) -> None:
+    with _lock:
+        if callback in _exit_sweeps:
+            _exit_sweeps.remove(callback)
 
 
 def track_process_group(pid: int) -> None:
@@ -69,8 +87,14 @@ def kill_all_tracked() -> None:
     with _lock:
         pids = list(_tracked)
         _tracked.clear()
+        sweeps = list(_exit_sweeps)
     for pid in pids:
         kill_process_group(pid)
+    for sweep in sweeps:
+        try:
+            sweep()
+        except Exception:  # noqa: BLE001 - a shutdown sweep must never raise
+            pass
 
 
 def _install_handlers() -> None:

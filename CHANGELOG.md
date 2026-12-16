@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Role isolation (opt-in).** `LH_HARNESS_MCP_GATEWAY_KEY_<ROLE>` gives one
+  role its own gateway key, which never reaches another role's MCP config or
+  child environment. `LH_HARNESS_EXECUTOR_USER` starts the workspace-writing
+  roles as a separate OS user and kills every process of that user before each
+  non-executor episode, on stop/abort and at run end. Needs `CAP_SETUID` and
+  `CAP_SETGID` (Linux). See "Role isolation" in the README.
+
 ### V1.5 release qualification
 
 - **Waived mid-round restore gap: `easybutt0n-48`.** V1.5 waives only the

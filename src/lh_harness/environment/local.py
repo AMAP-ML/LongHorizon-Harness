@@ -102,6 +102,7 @@ class LocalEnvironment:
         tee_path: str | None = None,
         no_output_stall_seconds: int | float | None = None,
         child_env: dict[str, str] | None = None,
+        run_as=None,
     ) -> ExecResult:
         """Run ``command``, enforcing both a total budget and a stall watchdog.
 
@@ -122,7 +123,16 @@ class LocalEnvironment:
         a slow episode keeps the watchdog fed, a hung one trips it.  ``None``
         (the default) disables the watchdog so non-agent callers keep the old
         semantics.
+
+        ``run_as`` (a :class:`lh_harness.role_isolation.ExecutorIdentity`)
+        starts the child as that OS user (``user``/``group``/``extra_groups``)
+        and requires an explicit ``child_env``.  On timeout, stall or
+        cancellation every process of that user is killed, not only the
+        child's process group: a ``setsid`` descendant leaves the group.
         """
+        if run_as is not None and child_env is None:
+            raise ValueError("run_as requires an explicit child_env")
+        user_kwargs: dict[str, object] = run_as.popen_kwargs() if run_as is not None else {}
         start = time.monotonic()
         proc = None
         io_task: asyncio.Task[None] | None = None
@@ -164,6 +174,7 @@ class LocalEnvironment:
                 # can far exceed asyncio's default 64KB StreamReader limit and
                 # truncate the trajectory. Raise the limit so full lines survive.
                 limit=64 * 1024 * 1024,
+                **user_kwargs,
             )
             track_process_group(proc.pid)
             # Always drain incrementally. Besides powering the live dashboard,
@@ -191,7 +202,7 @@ class LocalEnvironment:
                         )
                     except asyncio.TimeoutError:
                         stall_fired = True
-                        await self._terminate(proc)
+                        await self._terminate(proc, run_as)
                         return
                     # Output arrived; arm the next silent window.
 
@@ -238,7 +249,7 @@ class LocalEnvironment:
                 duration_ms=int((time.monotonic() - start) * 1000),
             )
         except asyncio.TimeoutError:
-            await self._terminate(proc)
+            await self._terminate(proc, run_as)
             await self._finish_io(io_task)
             captured_stderr = mask_credentials(
                 bytes(stderr_chunks).decode("utf-8", errors="replace")
@@ -254,15 +265,29 @@ class LocalEnvironment:
         except BaseException:
             # Covers Ctrl+C and task cancellation: kill the agent before the
             # exception unwinds, or it keeps running with no parent.
-            await self._terminate(proc)
+            await self._terminate(proc, run_as)
             await self._finish_io(io_task)
             raise
         finally:
             if proc is not None:
                 untrack_process_group(proc.pid)
 
+    @classmethod
+    async def _terminate(cls, proc, run_as=None) -> None:
+        """Kill the agent; with ``run_as``, also every process of that user."""
+        try:
+            await cls._terminate_group(proc)
+        finally:
+            if run_as is not None:
+                from ..role_isolation import kill_user_processes
+
+                # Blocking but bounded; run it off the event loop.  Shielded
+                # so a second cancellation cannot skip the sweep.
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(asyncio.to_thread(kill_user_processes, run_as))
+
     @staticmethod
-    async def _terminate(proc) -> None:
+    async def _terminate_group(proc) -> None:
         """SIGTERM the agent's whole group, escalating to SIGKILL if it lingers."""
         if proc is None or proc.returncode is not None:
             return

@@ -154,6 +154,20 @@ CATALOG: tuple[SettingSpec, ...] = (
     _caller_spec("chat-agent"),
     SettingSpec("LH_HARNESS_MCP_GATEWAY_KEY", "LiteLLM gateway key that runs use for MCP tools", True,
                 kind="credential", restriction="gateway"),
+    # Per-role gateway keys: each overrides the shared key for that role only
+    # and never reaches another role's config or environment.
+    SettingSpec("LH_HARNESS_MCP_GATEWAY_KEY_AUDITOR",
+                "Gateway key for the auditor role only (default: the shared gateway key)", True,
+                kind="credential", restriction="gateway"),
+    SettingSpec("LH_HARNESS_MCP_GATEWAY_KEY_EXECUTOR",
+                "Gateway key for the executor roles only (default: the shared gateway key)", True,
+                kind="credential", restriction="gateway"),
+    SettingSpec("LH_HARNESS_MCP_GATEWAY_KEY_MANAGER",
+                "Gateway key for the manager role only (default: the shared gateway key)", True,
+                kind="credential", restriction="gateway"),
+    SettingSpec("LH_HARNESS_EXECUTOR_USER",
+                "OS user (name or uid) executor agents run as; empty = the harness user. "
+                "Needs CAP_SETUID/CAP_SETGID (Linux)", False),
     SettingSpec("LH_HARNESS_MCP_GATEWAY_URL", "MCP gateway URL (empty = public gateway, 'lan' = LAN alias)", False),
     SettingSpec("GH_TOKEN", "GitHub token runs use (scope it to this node's repos)", True,
                 kind="credential", restriction="github"),

@@ -31,6 +31,7 @@ from .types import (
     DEFAULT_DEEPSEEK_HARNESS_MODEL,
     DEFAULT_OPENCODE_MODEL,
     DEFAULT_MAX_ROUNDS,
+    DEFAULT_STATE_ROOT,
     DEFAULT_WORKSPACE_PATH,
     MAX_ROUNDS,
     EpisodeBudget,
@@ -2199,6 +2200,31 @@ def _run_command(args: argparse.Namespace) -> int:
         print(f"Cannot start run: {exc}", file=sys.stderr)
         return 2
 
+    # Executor-user isolation (opt-in, LH_HARNESS_EXECUTOR_USER): validated
+    # here, before any adapter renders a config or any agent starts, so a
+    # misconfiguration fails the run instead of quietly running the executor
+    # as the harness user.
+    from . import role_isolation
+
+    try:
+        state_root = Path(os.environ.get("LH_HARNESS_STATE_ROOT") or DEFAULT_STATE_ROOT).expanduser()
+        executor_isolation = role_isolation.activate(
+            run_id=run_id,
+            workspace=workspace,
+            private_paths=_outermost_paths(
+                args.runs_root, run_dir, log_dir, harness_dir, prompt_dir, state_root
+            ),
+            tighten_paths=(run_dir, args.runs_root, state_root),
+        )
+    except (role_isolation.ExecutorIsolationError, OSError) as exc:
+        print(f"Cannot start run: {exc}", file=sys.stderr)
+        return 2
+    if executor_isolation is not None:
+        print(
+            f"Executor:  runs as {executor_isolation.identity.name} "
+            f"(uid {executor_isolation.identity.uid})"
+        )
+
     print(f"Run id:    {run_id}")
     print(f"Run dir:   {run_dir.resolve()}")
     print(f"Workspace: {workspace}")
@@ -2407,7 +2433,9 @@ def _run_command(args: argparse.Namespace) -> int:
                 allow_auditor_write_mcp=getattr(args, "allow_auditor_write_mcp", False),
                 task=task,
                 gateway_mcp_servers=(
-                    graphify_servers_for_task(task) if gateway_configured() else ()
+                    graphify_servers_for_task(task)
+                    if gateway_configured(effective_permission_role)
+                    else ()
                 ),
                 queue_id=getattr(args, "queue_id", None),
                 trio=getattr(args, "trio", None),
@@ -2495,6 +2523,8 @@ def _run_command(args: argparse.Namespace) -> int:
             returncode=0,
         )
     finally:
+        # Run end: no process of the executor user outlives the run.
+        role_isolation.deactivate()
         # The summary is printed before the dashboard blocks, so the outcome is
         # visible in the console even when the operator leaves the UI running.
         if report is not None:
@@ -3047,6 +3077,7 @@ def _build_agent(
             hidden_paths=hidden_paths,
             reasoning_effort=reasoning_effort,
             gateway_mcp_servers=gateway_mcp_servers,
+            role=role,
         )
         if model is not None:
             kwargs["model"] = model

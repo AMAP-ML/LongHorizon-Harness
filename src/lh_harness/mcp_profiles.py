@@ -141,13 +141,72 @@ def _normalise_gateway_url(url: str | None) -> str:
     return text
 
 
-def _gateway_key() -> str | None:
-    """Return the configured gateway key, or None if missing."""
-    value = os.environ.get("LH_HARNESS_MCP_GATEWAY_KEY")
+GATEWAY_KEY_ENV = "LH_HARNESS_MCP_GATEWAY_KEY"
+#: ``LH_HARNESS_MCP_GATEWAY_KEY_<ROLE>`` overrides the shared key for one role
+#: (``_AUDITOR``, ``_EXECUTOR``, ``_MANAGER``, or an internal role name such as
+#: ``_CLI_AUDITOR``).  A role-specific key reaches only that role's rendered
+#: config and child environment; see :func:`scrub_foreign_gateway_keys`.
+ROLE_GATEWAY_KEY_PREFIX = GATEWAY_KEY_ENV + "_"
+
+
+def role_gateway_key_env_names(role: str | None) -> tuple[str, ...]:
+    """The role-specific key variables for ``role``, most specific first."""
+    if not role:
+        return ()
+    names: list[str] = []
+    for candidate in (role, _public_role(role)):
+        suffix = re.sub(r"[^A-Z0-9]+", "_", str(candidate).upper()).strip("_")
+        if not suffix:
+            continue
+        name = ROLE_GATEWAY_KEY_PREFIX + suffix
+        if name not in names:
+            names.append(name)
+    return tuple(names)
+
+
+def _env_value(name: str) -> str | None:
+    value = os.environ.get(name)
     if value is None:
         return None
     text = str(value).strip()
     return text if text else None
+
+
+def gateway_key_env_name(role: str | None = None) -> str:
+    """The variable that supplies ``role``'s gateway key (for env-name references).
+
+    The most specific role variable that is set wins; otherwise the shared
+    :data:`GATEWAY_KEY_ENV`.
+    """
+    for name in role_gateway_key_env_names(role):
+        if _env_value(name) is not None:
+            return name
+    return GATEWAY_KEY_ENV
+
+
+def _gateway_key(role: str | None = None) -> str | None:
+    """Return the gateway key for ``role`` (or the shared key), or None if missing."""
+    return _env_value(gateway_key_env_name(role))
+
+
+def foreign_gateway_key_env_names(role: str | None, environ) -> tuple[str, ...]:
+    """Role-specific key variables in ``environ`` that do NOT belong to ``role``."""
+    own = set(role_gateway_key_env_names(role))
+    return tuple(
+        name
+        for name in environ
+        if str(name).startswith(ROLE_GATEWAY_KEY_PREFIX) and name not in own
+    )
+
+
+def scrub_foreign_gateway_keys(environ, role: str | None) -> dict[str, str]:
+    """Copy of ``environ`` without any other role's ``LH_HARNESS_MCP_GATEWAY_KEY_*``.
+
+    The shared key and ``role``'s own role-specific key are kept; with no
+    role, every role-specific key is removed.
+    """
+    foreign = set(foreign_gateway_key_env_names(role, environ))
+    return {key: value for key, value in environ.items() if key not in foreign}
 
 
 def _extra_gateway_headers() -> dict[str, str]:
@@ -424,7 +483,7 @@ def resolve_profile(
         profile = _builtin_profile(resolved_name)
 
     # If gateway key is missing, non-none profiles become none.
-    effective_key = gateway_key if gateway_key is not None else _gateway_key()
+    effective_key = gateway_key if gateway_key is not None else _gateway_key(role)
     if not profile.is_none() and effective_key is None:
         return McpProfile(
             name="none",
@@ -454,9 +513,9 @@ def resolve_profile(
     )
 
 
-def gateway_configured() -> bool:
-    """Return whether a gateway key is configured."""
-    return _gateway_key() is not None
+def gateway_configured(role: str | None = None) -> bool:
+    """Return whether a gateway key is configured (for ``role``, when given)."""
+    return _gateway_key(role) is not None
 
 
 def graphify_servers_for_task(task: str) -> tuple[str, ...]:
@@ -508,11 +567,13 @@ def render_mcp_config(
 
     Returns the generated path, or None for the "none" profile.  The file is
     written with mode 0600.  The Authorization header value is never logged.
+    The key is ``role``'s own ``LH_HARNESS_MCP_GATEWAY_KEY_<ROLE>`` when set,
+    else the shared key: another role's key never reaches this file.
     """
     if profile.is_none():
         return None
 
-    key = gateway_key if gateway_key is not None else _gateway_key()
+    key = gateway_key if gateway_key is not None else _gateway_key(role)
     if key is None:
         raise RuntimeError("cannot render MCP config without LH_HARNESS_MCP_GATEWAY_KEY")
 
