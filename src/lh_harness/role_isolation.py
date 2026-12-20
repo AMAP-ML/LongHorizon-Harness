@@ -100,6 +100,16 @@ class ExecutorIsolationError(RuntimeError):
     """The executor user is configured but cannot be used safely."""
 
 
+class ExecutorSweepError(ExecutorIsolationError):
+    """The executor-user process sweep could not VERIFY its own result.
+
+    Raised when ``/proc`` cannot be enumerated, a process's status cannot be
+    read (other than the process having vanished), or the kill helper fails.
+    Such a sweep is UNKNOWN, never "zero processes left": callers must treat
+    it as a failure, not as a clean sweep.
+    """
+
+
 def configured_executor_user(environ: Mapping[str, str] | None = None) -> str | None:
     """Return the configured executor user (name or uid), or None when unset."""
     source = os.environ if environ is None else environ
@@ -259,25 +269,49 @@ def _euid() -> int:
     return os.geteuid() if hasattr(os, "geteuid") else -1
 
 
+#: ``errno`` values that mean a ``/proc/<pid>`` entry disappeared between the
+#: enumeration and the read: the one failure that cannot hide a survivor.
+_PROC_VANISHED_ERRNOS = frozenset({errno.ENOENT, errno.ESRCH})
+
+
+def _is_vanished_process(exc: OSError) -> bool:
+    """True when ``exc`` only says the scanned process is already gone."""
+    if isinstance(exc, (FileNotFoundError, ProcessLookupError)):
+        return True
+    return isinstance(exc, OSError) and exc.errno in _PROC_VANISHED_ERRNOS
+
+
 def _pids_owned_by(uid: int) -> list[int]:
-    """Live (non-zombie) pids whose real, effective or saved uid is ``uid``."""
+    """Live (non-zombie) pids whose real, effective or saved uid is ``uid``.
+
+    Fails CLOSED: an empty list means every ``/proc`` entry was read and none
+    belongs to ``uid``.  If ``/proc`` cannot be listed, or a status file cannot
+    be read for any reason other than the process having vanished, an
+    :class:`ExecutorSweepError` is raised: an unreadable entry may be a live
+    executor process, so skipping it would report a clean sweep beside one.
+    """
     pids: list[int] = []
     me = os.getpid()
     try:
         entries = os.listdir("/proc")
-    except OSError:
-        return pids
+    except OSError as exc:
+        raise ExecutorSweepError(f"cannot enumerate /proc to sweep uid {uid}: {exc.strerror or exc}") from exc
     for entry in entries:
         if not entry.isdigit():
             continue
         pid = int(entry)
         if pid == me:
             continue
+        status_path = f"/proc/{pid}/status"
         try:
-            with open(f"/proc/{pid}/status", "r", encoding="utf-8", errors="replace") as fh:
+            with open(status_path, "r", encoding="utf-8", errors="replace") as fh:
                 status = fh.read()
-        except OSError:
-            continue
+        except OSError as exc:
+            if _is_vanished_process(exc):
+                continue
+            raise ExecutorSweepError(
+                f"cannot read {status_path} to sweep uid {uid}: {exc.strerror or exc}"
+            ) from exc
         state = ""
         uids: list[int] = []
         for line in status.splitlines():
@@ -303,15 +337,29 @@ def kill_user_processes(identity: ExecutorIdentity, *, timeout: float = 10.0) ->
     that keep forking.  A ``/proc`` scan then confirms nothing is left (and
     SIGKILLs a straggler directly).  Never targets root or the harness's own
     uid.
+
+    Fails CLOSED: the returned count is trusted only when the kill helper ran
+    and every scan completed.  If the helper fails or cannot be started, or a
+    scan cannot verify its result, :class:`ExecutorSweepError` is raised
+    instead of a number: a setsid descendant is invisible to the harness's own
+    process-group kills, so a sweep whose ``kill -9 -1`` did not run proves
+    nothing about it.
     """
     if identity.uid in {0, _euid()}:
         raise ExecutorIsolationError("refusing to sweep processes of root or of the harness user")
     deadline = time.monotonic() + timeout
     while True:
         try:
-            _run_as(identity, _KILL_ALL_SCRIPT, timeout=10)
+            result = _run_as(identity, _KILL_ALL_SCRIPT, timeout=10)
         except (OSError, subprocess.SubprocessError) as exc:
-            logger.warning("executor sweep helper failed: %s", type(exc).__name__)
+            raise ExecutorSweepError(
+                f"executor kill helper did not run for uid {identity.uid}: {type(exc).__name__}"
+            ) from exc
+        if result.returncode != 0:
+            raise ExecutorSweepError(
+                f"executor kill helper failed for uid {identity.uid} (exit {result.returncode}): "
+                f"{result.stderr.decode('utf-8', 'replace').strip()[-500:]}"
+            )
         remaining = _pids_owned_by(identity.uid)
         for pid in remaining:
             try:
@@ -400,7 +448,12 @@ class ExecutorIsolation:
 
     # -- lifecycle ------------------------------------------------------------
     def sweep(self) -> int:
-        """Kill every executor-user process.  Returns the count left (0 = clean)."""
+        """Kill every executor-user process.  Returns the count left (0 = clean).
+
+        Raises :class:`ExecutorSweepError` when the sweep could not verify its
+        own result (see :func:`kill_user_processes`); callers must treat that
+        as a failed sweep, never as a clean one.
+        """
         remaining = kill_user_processes(self.identity)
         if remaining:
             logger.error("executor sweep left %d process(es) of uid %d", remaining, self.identity.uid)
@@ -678,9 +731,20 @@ def sweep_after_worker_exit(*, wait_seconds: float = 30.0) -> threading.Thread |
                         return
                     time.sleep(0.1)
             try:
-                kill_user_processes(identity)
+                remaining = kill_user_processes(identity)
+            except ExecutorSweepError as exc:
+                # Unknown, not clean: the supervisor must not read this as a
+                # verified sweep.  Still only logged: this runs in a thread.
+                logger.error("executor sweep after worker exit could not verify its result: %s", exc)
             except Exception as exc:  # noqa: BLE001 - best effort, never raise in a thread
                 logger.warning("executor sweep after worker exit failed: %s", type(exc).__name__)
+            else:
+                if remaining:
+                    logger.error(
+                        "executor sweep after worker exit left %d process(es) of uid %d",
+                        remaining,
+                        identity.uid,
+                    )
         finally:
             os.close(fd)
 
@@ -695,6 +759,7 @@ __all__ = [
     "ExecutorIdentity",
     "ExecutorIsolation",
     "ExecutorIsolationError",
+    "ExecutorSweepError",
     "activate",
     "configured_executor_user",
     "current",

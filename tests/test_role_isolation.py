@@ -8,8 +8,10 @@ cannot read the auditor's secrets lives in ``test_role_isolation_linux.py``.
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -470,6 +472,164 @@ def test_kill_user_processes_refuses_root_and_self() -> None:
         identity = role_isolation.ExecutorIdentity("x", uid, uid, (), "/")
         with pytest.raises(role_isolation.ExecutorIsolationError):
             role_isolation.kill_user_processes(identity)
+
+
+# ---------------------------------------------------------------------------
+# Finding 2 (review 7883461221): a failed /proc scan is UNKNOWN, never "zero".
+# ---------------------------------------------------------------------------
+
+_SWEEP_UID = 4242
+
+
+def _sweep_identity() -> role_isolation.ExecutorIdentity:
+    return role_isolation.ExecutorIdentity("exec", _SWEEP_UID, _SWEEP_UID, (), "/home/exec")
+
+
+def _proc_entry(pid: int, uid: int | None = None, state: str = "S") -> str:
+    """A ``/proc/<pid>/status`` body owned by ``uid`` (or by root when None)."""
+    owner = _SWEEP_UID if uid is None else uid
+    return f"Name:\tsleep\nState:\t{state} (sleeping)\nUid:\t{owner}\t{owner}\t{owner}\t{owner}\n"
+
+
+def _patch_proc(monkeypatch: pytest.MonkeyPatch, entries: dict[str, str | Exception]) -> list[str]:
+    """Serve a synthetic ``/proc``: ``entries`` maps ``<pid>`` to a status body.
+
+    The harness's own pid is always present (and always skipped) so the scan
+    exercises its self-exclusion without depending on the real ``/proc``.
+    """
+    opened: list[str] = []
+    table = {"self": "x", str(os.getpid()): _proc_entry(os.getpid(), uid=0), **entries}
+
+    def fake_listdir(path: str) -> list[str]:
+        assert path == "/proc"
+        return list(table)
+
+    def fake_open(path: str, *args, **kwargs):
+        opened.append(path)
+        body = table[path.split("/")[2]]
+        if isinstance(body, Exception):
+            raise body
+        return io.StringIO(body)
+
+    monkeypatch.setattr(role_isolation.os, "listdir", fake_listdir)
+    monkeypatch.setattr("builtins.open", fake_open)
+    return opened
+
+
+def _no_kill_helper(monkeypatch: pytest.MonkeyPatch, returncode: int = 0) -> list[str]:
+    """Replace the ``kill -9 -1`` helper with a recording no-op."""
+    scripts: list[str] = []
+
+    def fake_run_as(identity, script, *args, **kwargs):
+        scripts.append(script)
+        return subprocess.CompletedProcess([script], returncode, b"", b"")
+
+    monkeypatch.setattr(role_isolation, "_run_as", fake_run_as)
+    monkeypatch.setattr(role_isolation.time, "sleep", lambda _s: None)
+    return scripts
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        PermissionError(13, "Permission denied"),
+        OSError(5, "Input/output error"),
+    ],
+    ids=["PermissionError", "OSError"],
+)
+def test_proc_enumeration_failure_is_an_error_not_zero(monkeypatch, error: OSError) -> None:
+    def failing_listdir(_path: str) -> list[str]:
+        raise error
+
+    monkeypatch.setattr(role_isolation.os, "listdir", failing_listdir)
+    with pytest.raises(role_isolation.ExecutorSweepError, match="proc"):
+        role_isolation._pids_owned_by(_SWEEP_UID)
+    with pytest.raises(role_isolation.ExecutorSweepError):
+        role_isolation.kill_user_processes(_sweep_identity())
+
+
+def test_proc_status_permission_denied_is_an_error_not_zero(monkeypatch) -> None:
+    # pid 10 is readable and owned by root; pid 11 belongs to the executor
+    # user but its status is unreadable.  Skipping it would report a clean
+    # sweep beside a live executor process.
+    _patch_proc(monkeypatch, {"10": _proc_entry(10, uid=0), "11": PermissionError(13, "denied")})
+    _no_kill_helper(monkeypatch)
+    with pytest.raises(role_isolation.ExecutorSweepError, match="/proc/11/status"):
+        role_isolation._pids_owned_by(_SWEEP_UID)
+    with pytest.raises(role_isolation.ExecutorSweepError):
+        role_isolation.kill_user_processes(_sweep_identity())
+
+
+def test_proc_status_vanished_process_is_tolerated(monkeypatch) -> None:
+    # ENOENT / ESRCH between listdir and open: the process is gone, which is
+    # the one failure that does not hide a survivor.
+    for gone in (FileNotFoundError(2, "No such file"), ProcessLookupError(3, "No such process")):
+        opened = _patch_proc(monkeypatch, {"10": _proc_entry(10, uid=0), "11": gone})
+        assert role_isolation._pids_owned_by(_SWEEP_UID) == []
+        assert "/proc/11/status" in opened
+    _patch_proc(monkeypatch, {"10": _proc_entry(10, uid=0), "11": FileNotFoundError(2, "gone")})
+    _no_kill_helper(monkeypatch)
+    assert role_isolation.kill_user_processes(_sweep_identity()) == 0
+
+
+def test_proc_scan_still_reports_a_real_survivor(monkeypatch) -> None:
+    # Guard for the fix: a readable executor-owned process is still found, is
+    # SIGKILLed directly on every pass, and the nonzero count reaches the
+    # caller once the deadline passes (it is never turned into an error).
+    _patch_proc(monkeypatch, {"10": _proc_entry(10, uid=0), "11": _proc_entry(11)})
+    _no_kill_helper(monkeypatch)
+    killed: list[int] = []
+    monkeypatch.setattr(role_isolation.os, "kill", lambda pid, sig: killed.append(pid))
+    # deadline = t0 + 1.0; pass 1 sees t0 (retry), pass 2 sees t0 + 100 (stop).
+    monkeypatch.setattr(role_isolation.time, "monotonic", _FrozenClock([0.0, 0.0, 100.0]))
+    assert role_isolation._pids_owned_by(_SWEEP_UID) == [11]
+    assert role_isolation.kill_user_processes(_sweep_identity(), timeout=1.0) == 1
+    assert killed and set(killed) == {11}
+    assert len(killed) == 2, "one direct SIGKILL per pass: the initial sweep and the retry"
+
+
+def test_kill_helper_failure_is_an_error_not_zero(monkeypatch) -> None:
+    # kill(-1, SIGKILL) by the executor user is the only thing that reaches
+    # setsid descendants; if it fails, a scan cannot vouch for them.
+    _patch_proc(monkeypatch, {})
+    seen: list[str] = []
+
+    def failing_helper(identity, script, *args, **kwargs):
+        seen.append(script)
+        return subprocess.CompletedProcess([script], 127, b"", b"sh: kill: not found")
+
+    monkeypatch.setattr(role_isolation, "_run_as", failing_helper)
+    monkeypatch.setattr(role_isolation.time, "sleep", lambda _s: None)
+    with pytest.raises(role_isolation.ExecutorSweepError, match="kill"):
+        role_isolation.kill_user_processes(_sweep_identity())
+    assert seen == [role_isolation._KILL_ALL_SCRIPT]
+
+
+def test_kill_helper_exception_is_an_error_not_zero(monkeypatch) -> None:
+    _patch_proc(monkeypatch, {})
+
+    def raising_helper(identity, script, *args, **kwargs):
+        raise subprocess.TimeoutExpired([script], 10)
+
+    monkeypatch.setattr(role_isolation, "_run_as", raising_helper)
+    with pytest.raises(role_isolation.ExecutorSweepError, match="kill"):
+        role_isolation.kill_user_processes(_sweep_identity())
+
+
+class _FrozenClock:
+    """``time.monotonic`` stub: returns ``ticks`` in order, then the last one."""
+
+    def __init__(self, ticks: list[float]) -> None:
+        self._ticks = list(ticks)
+
+    def __call__(self) -> float:
+        return self._ticks.pop(0) if len(self._ticks) > 1 else self._ticks[0]
+
+
+def test_sweep_after_failed_scan_does_not_raise_beyond_isolation_error(monkeypatch) -> None:
+    # Callers catch ExecutorIsolationError; the new error must stay inside that
+    # family so prepare_executor_episode / close keep failing closed on it.
+    assert issubclass(role_isolation.ExecutorSweepError, role_isolation.ExecutorIsolationError)
 
 
 def test_settings_json_is_parseable_for_mcp_config(role_keys, tmp_path) -> None:
