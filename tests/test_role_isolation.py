@@ -632,6 +632,142 @@ def test_sweep_after_failed_scan_does_not_raise_beyond_isolation_error(monkeypat
     assert issubclass(role_isolation.ExecutorSweepError, role_isolation.ExecutorIsolationError)
 
 
+# ---------------------------------------------------------------------------
+# Finding 4 (review 7883461221): run-end close() must not report a clean
+# close, nor release the executor-user lock, on an unverified cleanup.
+# ---------------------------------------------------------------------------
+
+
+def _lock_fd() -> int:
+    return os.pipe()[0]
+
+
+def _fd_open(fd: int) -> bool:
+    try:
+        os.fstat(fd)
+    except OSError:
+        return False
+    return True
+
+
+def _closeable_isolation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, survivors: int = 0):
+    """An ExecutorIsolation whose sweep and helpers are fully synthetic.
+
+    ``helpers`` records every (script, args) the close path runs; each helper
+    returns ``rmtree_rc`` for the rmtree script and 0 otherwise.
+    """
+    helpers: list[tuple[str, tuple[str, ...]]] = []
+    state = {"survivors": survivors, "rmtree_rc": 0, "rmtree_raises": None, "sweep_raises": None}
+
+    def fake_run_as(identity, script, *args, **kwargs):
+        helpers.append((script, args))
+        if script == role_isolation._RMTREE_SCRIPT:
+            if state["rmtree_raises"] is not None:
+                raise state["rmtree_raises"]
+            return subprocess.CompletedProcess([script], state["rmtree_rc"], b"", b"rm: busy")
+        return subprocess.CompletedProcess([script], 0, b"", b"")
+
+    def fake_sweep(self) -> int:
+        if state["sweep_raises"] is not None:
+            raise state["sweep_raises"]
+        return state["survivors"]
+
+    monkeypatch.setattr(role_isolation, "_run_as", fake_run_as)
+    monkeypatch.setattr(role_isolation.ExecutorIsolation, "sweep", fake_sweep)
+    isolation = role_isolation.ExecutorIsolation(
+        role_isolation.ExecutorIdentity("exec", _SWEEP_UID, _SWEEP_UID, (), str(tmp_path / "home")),
+        run_id="r-close",
+        workspace=tmp_path / "ws",
+        private_paths=(),
+        lock_fd=_lock_fd(),
+    )
+    return isolation, helpers, state
+
+
+def test_close_clean_path_removes_run_dir_and_releases_lock(monkeypatch, tmp_path) -> None:
+    isolation, helpers, _state = _closeable_isolation(monkeypatch, tmp_path)
+    lock_fd = isolation._lock_fd
+    isolation.close()
+    assert [script for script, _ in helpers] == [role_isolation._RMTREE_SCRIPT]
+    assert helpers[0][1] == (str(isolation.executor_run_dir),)
+    assert isolation._lock_fd is None
+    assert not _fd_open(lock_fd), "a verified clean close releases the executor-user lock"
+
+
+def test_close_with_survivors_is_a_cleanup_failure_and_keeps_the_lock(monkeypatch, tmp_path) -> None:
+    isolation, helpers, _state = _closeable_isolation(monkeypatch, tmp_path, survivors=2)
+    lock_fd = isolation._lock_fd
+    with pytest.raises(role_isolation.ExecutorIsolationError, match="survived|left"):
+        isolation.close()
+    # The files of a uid that still has processes are not trusted as cleaned.
+    assert role_isolation._RMTREE_SCRIPT not in [script for script, _ in helpers]
+    assert _fd_open(lock_fd), "the lock must be retained so the next worker fails fast"
+    # The retained lock can still be released explicitly once it is no longer
+    # needed; close() itself must stay idempotent.
+    isolation.release_lock()
+    assert not _fd_open(lock_fd)
+    isolation.close()
+
+
+def test_close_rmtree_nonzero_is_a_cleanup_failure(monkeypatch, tmp_path) -> None:
+    isolation, _helpers, state = _closeable_isolation(monkeypatch, tmp_path)
+    state["rmtree_rc"] = 1
+    lock_fd = isolation._lock_fd
+    with pytest.raises(role_isolation.ExecutorIsolationError, match="executor_run_dir|remove"):
+        isolation.close()
+    assert _fd_open(lock_fd)
+
+
+def test_close_rmtree_helper_exception_is_a_cleanup_failure(monkeypatch, tmp_path) -> None:
+    isolation, _helpers, state = _closeable_isolation(monkeypatch, tmp_path)
+    state["rmtree_raises"] = subprocess.TimeoutExpired(["sh"], 30)
+    lock_fd = isolation._lock_fd
+    with pytest.raises(role_isolation.ExecutorIsolationError, match="TimeoutExpired|remove"):
+        isolation.close()
+    assert _fd_open(lock_fd)
+
+
+def test_close_rmtree_that_leaves_the_dir_behind_is_a_cleanup_failure(monkeypatch, tmp_path) -> None:
+    # rc 0 but the directory is still there (a mount point, a stale NFS
+    # handle, a helper that lied): prompts and MCP configs would remain
+    # under the executor home for a later run on that UID.
+    isolation, _helpers, _state = _closeable_isolation(monkeypatch, tmp_path)
+    isolation.executor_run_dir.mkdir(parents=True)
+    lock_fd = isolation._lock_fd
+    with pytest.raises(role_isolation.ExecutorIsolationError, match="still exists"):
+        isolation.close()
+    assert _fd_open(lock_fd)
+
+
+def test_close_unknown_sweep_is_a_cleanup_failure(monkeypatch, tmp_path) -> None:
+    isolation, helpers, state = _closeable_isolation(monkeypatch, tmp_path)
+    sweep_error = role_isolation.ExecutorSweepError("cannot enumerate /proc")
+    state["sweep_raises"] = sweep_error
+    lock_fd = isolation._lock_fd
+    with pytest.raises(role_isolation.ExecutorIsolationError, match="could not verify") as caught:
+        isolation.close()
+    # The caller can still tell an UNKNOWN sweep from a verified nonzero one.
+    assert caught.value.__cause__ is sweep_error
+    assert helpers == [], "nothing is removed on an unverified sweep"
+    assert _fd_open(lock_fd)
+
+
+def test_close_without_lock_fd_still_verifies_cleanup(monkeypatch, tmp_path) -> None:
+    isolation, _helpers, _state = _closeable_isolation(monkeypatch, tmp_path, survivors=1)
+    os.close(isolation._lock_fd)
+    isolation._lock_fd = None
+    with pytest.raises(role_isolation.ExecutorIsolationError):
+        isolation.close()
+
+
+def test_close_keep_files_skips_rmtree_but_still_requires_a_clean_sweep(monkeypatch, tmp_path) -> None:
+    isolation, helpers, _state = _closeable_isolation(monkeypatch, tmp_path)
+    lock_fd = isolation._lock_fd
+    isolation.close(remove_files=False)
+    assert helpers == []
+    assert not _fd_open(lock_fd)
+
+
 def test_settings_json_is_parseable_for_mcp_config(role_keys, tmp_path) -> None:
     profile = resolve_profile("cli_auditor", run_profile="audit")
     path = render_mcp_config(profile, run_id="r", role="cli_auditor", run_dir=tmp_path, session_id="s")

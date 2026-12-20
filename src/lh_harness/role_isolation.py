@@ -476,24 +476,63 @@ class ExecutorIsolation:
             )
 
     def close(self, *, remove_files: bool = True) -> None:
-        """Run end: sweep, remove the executor's per-run files, release the lock."""
+        """Run end: sweep, remove the executor's per-run files, release the lock.
+
+        Fails CLOSED.  The lock is released only after the sweep verified that
+        no process of the executor user is left AND the executor run directory
+        (prompts, MCP configs, temp files) is actually gone.  Otherwise an
+        :class:`ExecutorIsolationError` is raised, the lock is RETAINED so the
+        next worker naming this uid fails fast instead of starting beside the
+        survivors or the leftover files, and :meth:`release_lock` is the
+        caller's explicit way to give it up.  Each failure is reported once;
+        a second :meth:`close` is a no-op.
+        """
         if self._closed:
             return
         self._closed = True
+        failures: list[str] = []
+        cause: BaseException | None = None
+        remaining = 0
         try:
-            self.sweep()
-            if remove_files:
-                try:
-                    _run_as(self.identity, _RMTREE_SCRIPT, str(self.executor_run_dir))
-                except (OSError, subprocess.SubprocessError):
-                    pass
-        finally:
-            if self._lock_fd is not None:
-                try:
-                    os.close(self._lock_fd)
-                except OSError:
-                    pass
-                self._lock_fd = None
+            remaining = self.sweep()
+        except ExecutorIsolationError as exc:
+            failures.append(f"executor sweep could not verify its result: {exc}")
+            cause = exc
+        if remaining:
+            failures.append(
+                f"{remaining} executor process(es) of uid {self.identity.uid} survived the sweep"
+            )
+        if not failures and remove_files:
+            failures.extend(self._remove_executor_run_dir())
+        if failures:
+            message = "executor-user cleanup failed at run end: " + "; ".join(failures)
+            logger.error("%s (executor-user lock for uid %d retained)", message, self.identity.uid)
+            raise ExecutorIsolationError(message) from cause
+        self.release_lock()
+
+    def _remove_executor_run_dir(self) -> list[str]:
+        """Remove ``executor_run_dir`` as the executor user; return failures."""
+        try:
+            result = _run_as(self.identity, _RMTREE_SCRIPT, str(self.executor_run_dir))
+        except (OSError, subprocess.SubprocessError) as exc:
+            return [f"could not remove {self.executor_run_dir}: {type(exc).__name__}"]
+        if result.returncode != 0:
+            return [
+                f"could not remove {self.executor_run_dir} (exit {result.returncode}): "
+                f"{result.stderr.decode('utf-8', 'replace').strip()[-500:]}"
+            ]
+        if os.path.lexists(self.executor_run_dir):
+            return [f"{self.executor_run_dir} still exists after removal"]
+        return []
+
+    def release_lock(self) -> None:
+        """Release the executor-user lock (kept by :meth:`close` on failure)."""
+        if self._lock_fd is not None:
+            try:
+                os.close(self._lock_fd)
+            except OSError:
+                pass
+            self._lock_fd = None
 
 
 def _chown_tree(root: Path, uid: int, gid: int, *, skip: tuple[Path, ...] = ()) -> None:
@@ -660,7 +699,14 @@ def activate(
 
 
 def deactivate() -> None:
-    """Run end: sweep, clean up and release (idempotent)."""
+    """Run end: sweep, clean up and release (idempotent).
+
+    Raises :class:`ExecutorIsolationError` when the cleanup could not be
+    verified (see :meth:`ExecutorIsolation.close`); the active isolation is
+    dropped either way, and the executor-user lock stays held in this process
+    until it exits so a later worker on that uid cannot start beside what was
+    left behind.
+    """
     global _ACTIVE
     with _ACTIVE_LOCK:
         isolation, _ACTIVE = _ACTIVE, None
