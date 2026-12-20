@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import errno
 import json
+import logging
 import os
 import platform
 import re
@@ -2523,8 +2524,10 @@ def _run_command(args: argparse.Namespace) -> int:
             returncode=0,
         )
     finally:
-        # Run end: no process of the executor user outlives the run.
-        role_isolation.deactivate()
+        # Run end: no process of the executor user outlives the run.  The guard
+        # fails closed on an unverified cleanup, but never lets that failure
+        # replace an exception the run itself is already propagating.
+        _deactivate_role_isolation()
         # The summary is printed before the dashboard blocks, so the outcome is
         # visible in the console even when the operator leaves the UI running.
         if report is not None:
@@ -2547,6 +2550,66 @@ def _run_command(args: argparse.Namespace) -> int:
 
     final_report = report or {"status": "failed", "completion_satisfied": False}
     return 0 if final_report.get("completion_satisfied") else 1
+
+
+#: Attribute set on a run's own in-flight exception when the run-end executor
+#: isolation cleanup failed while that exception propagated.  Mirrors
+#: ``environment.local.CANCELLED_CLEANUP_FAILURE_ATTR`` for the episode path.
+LH_ISOLATION_CLEANUP_ERROR_ATTR = "lh_isolation_cleanup_error"
+
+#: Sentinel for ``_deactivate_role_isolation``: take the in-flight exception from
+#: ``sys.exc_info()``, which inside a propagating ``finally`` is the exception
+#: the ``try`` statement is propagating (true on every supported Python).
+_IN_FLIGHT_UNSET = object()
+
+logger = logging.getLogger(__name__)
+
+
+def _deactivate_role_isolation(in_flight: BaseException | None | object = _IN_FLIGHT_UNSET) -> None:
+    """Run end: deactivate executor isolation without masking the run's own error.
+
+    ``role_isolation.deactivate()`` fails closed -- it raises
+    ``ExecutorIsolationError`` when the run-end sweep or the removal of the
+    executor's files could not be verified.  It runs in the ``finally`` of
+    ``_run_command``, where a bare call would REPLACE an in-flight exception
+    with the cleanup failure and hide why the run ended.  This guard keeps both:
+
+    * an exception in flight (``in_flight``, or -- by default -- the one
+      ``sys.exc_info()`` reports while a ``finally`` propagates it) continues
+      to propagate, with the cleanup failure logged, printed to stderr and
+      attached to it as ``LH_ISOLATION_CLEANUP_ERROR_ATTR`` (plus an exception
+      note on Python 3.11+).  The in-flight exception's ``__context__`` is left
+      alone: the cleanup failure did not cause the run's error and must not
+      be rendered as if it had;
+    * with nothing in flight, the cleanup failure itself propagates (fail
+      closed), exactly as ``deactivate()`` raised it.
+
+    Only ``ExecutorIsolationError`` is treated as a cleanup failure; any other
+    error from ``deactivate()`` propagates untouched in both branches.  The
+    cleanup still runs exactly once, at the same point of the run.
+    """
+    from . import role_isolation
+
+    if in_flight is _IN_FLIGHT_UNSET:
+        in_flight = sys.exc_info()[1]
+    try:
+        role_isolation.deactivate()
+    except role_isolation.ExecutorIsolationError as cleanup_error:
+        if in_flight is None:
+            raise
+        logger.error(
+            "executor isolation cleanup failed at run end while the run's own error "
+            "(%s: %s) propagated; both are reported, the run error first: %s",
+            type(in_flight).__name__,
+            in_flight,
+            cleanup_error,
+        )
+        note = f"executor isolation cleanup failed at run end: {cleanup_error}"
+        print(note, file=sys.stderr)
+        setattr(in_flight, LH_ISOLATION_CLEANUP_ERROR_ATTR, cleanup_error)
+        add_note = getattr(in_flight, "add_note", None)
+        if add_note is not None:
+            add_note(note)
 
 
 def _outermost_paths(*paths: str | Path) -> tuple[str, ...]:
