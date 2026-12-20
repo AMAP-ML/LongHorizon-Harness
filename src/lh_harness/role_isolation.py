@@ -110,6 +110,23 @@ class ExecutorSweepError(ExecutorIsolationError):
     """
 
 
+class ExecutorIsolationCleanupError(ExecutorIsolationError):
+    """An episode's isolation cleanup did not end in a verified clean state.
+
+    Raised by ``LocalEnvironment._terminate`` when the executor-user sweep
+    after a timeout, stall or cancellation raised (:class:`ExecutorSweepError`
+    chained as the cause) or reported processes still alive.  The episode
+    must not continue as though the executor user had nothing left running.
+    """
+
+    def __init__(self, message: str, *, remaining: int = 0, cause: BaseException | None = None) -> None:
+        super().__init__(message)
+        #: Processes the sweep verified as still alive (0 when the sweep was UNKNOWN).
+        self.remaining = remaining
+        if cause is not None:
+            self.__cause__ = cause
+
+
 def configured_executor_user(environ: Mapping[str, str] | None = None) -> str | None:
     """Return the configured executor user (name or uid), or None when unset."""
     source = os.environ if environ is None else environ
@@ -804,6 +821,7 @@ __all__ = [
     "GATEWAY_KEY_ENV",
     "ExecutorIdentity",
     "ExecutorIsolation",
+    "ExecutorIsolationCleanupError",
     "ExecutorIsolationError",
     "ExecutorSweepError",
     "activate",

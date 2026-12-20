@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import shlex
 import shutil
@@ -13,6 +14,7 @@ from pathlib import Path
 
 from ..types import DEFAULT_TMP_DIR, ExecResult
 from ..credential_mask import mask_credentials, mask_credentials_bytes
+from ..role_isolation import ExecutorIsolationCleanupError, ExecutorIsolationError
 from ..supervisor.control_bus import _ensure_dir_fd_nofollow, _open_private_regular_at
 from ..trajectory_artifacts import StreamingTrajectoryArtifactWriter
 from ..utils.process_group import (
@@ -30,6 +32,17 @@ _MAX_STDOUT_CAPTURE_BYTES = 32 * 1024 * 1024
 _MAX_STDERR_CAPTURE_BYTES = 4 * 1024 * 1024
 _MAX_LIVE_TRAJECTORY_BYTES = 16 * 1024 * 1024
 _TEE_COMPACTION_SLACK_BYTES = 1024 * 1024
+
+logger = logging.getLogger(__name__)
+
+#: Marker that prefixes an isolation-cleanup failure appended to an episode's
+#: stderr, so a reader can tell a verified clean timeout from one that left
+#: executor-user processes behind (or could not verify it).
+_ISOLATION_CLEANUP_MARKER = "isolation_cleanup_error"
+
+#: Attribute set on a re-raised ``asyncio.CancelledError`` carrying the
+#: isolation cleanup failure that happened while the cancellation unwound.
+CANCELLED_CLEANUP_FAILURE_ATTR = "lh_isolation_cleanup_error"
 
 
 def _append_bounded_tail(buffer: bytearray, chunk: bytes, limit: int) -> None:
@@ -129,6 +142,11 @@ class LocalEnvironment:
         and requires an explicit ``child_env``.  On timeout, stall or
         cancellation every process of that user is killed, not only the
         child's process group: a ``setsid`` descendant leaves the group.
+        That sweep must VERIFY a clean result: if it could not, or left
+        processes alive, the timeout/stall result carries an
+        ``isolation_cleanup_error`` line in ``stderr`` and a cancellation has
+        the failure attached to it (``CANCELLED_CLEANUP_FAILURE_ATTR``), so
+        no path reports a cleanup that did not happen.
         """
         if run_as is not None and child_env is None:
             raise ValueError("run_as requires an explicit child_env")
@@ -144,6 +162,9 @@ class LocalEnvironment:
             asyncio.Event() if no_output_stall_seconds is not None else None
         )
         stall_fired = False
+        # Set when the watchdog's cleanup of the executor user failed, so the
+        # stall result can carry it instead of reading as a clean kill.
+        stall_cleanup_error: list[ExecutorIsolationCleanupError] = []
         try:
             # The Web bearer token protects the supervisor control plane.  An
             # embedded ``run --dashboard`` executes agent CLIs directly from
@@ -202,7 +223,17 @@ class LocalEnvironment:
                         )
                     except asyncio.TimeoutError:
                         stall_fired = True
-                        await self._terminate(proc, run_as)
+                        try:
+                            await self._terminate(proc, run_as)
+                        except ExecutorIsolationCleanupError as cleanup_error:
+                            stall_cleanup_error.append(cleanup_error)
+                        except asyncio.CancelledError as cancel:
+                            # exec() cancels the watchdog as soon as the child
+                            # is gone; the sweep's failure, if any, rides on it.
+                            attached = getattr(cancel, CANCELLED_CLEANUP_FAILURE_ATTR, None)
+                            if isinstance(attached, ExecutorIsolationCleanupError):
+                                stall_cleanup_error.append(attached)
+                            raise
                         return
                     # Output arrived; arm the next silent window.
 
@@ -235,6 +266,8 @@ class LocalEnvironment:
                     f"Stalled execution detected: no output for {stall_seconds:g}s "
                     f"(termination_reason=stall)"
                 )
+                if stall_cleanup_error:
+                    stall_message += "\n" + self._cleanup_note(stall_cleanup_error[0])
                 return ExecResult(
                     stdout=bytes(stdout_chunks).decode("utf-8", errors="replace"),
                     stderr=(captured_stderr + "\n" + stall_message).lstrip("\n"),
@@ -249,12 +282,14 @@ class LocalEnvironment:
                 duration_ms=int((time.monotonic() - start) * 1000),
             )
         except asyncio.TimeoutError:
-            await self._terminate(proc, run_as)
+            cleanup_note = await self._terminate_note(proc, run_as)
             await self._finish_io(io_task)
             captured_stderr = mask_credentials(
                 bytes(stderr_chunks).decode("utf-8", errors="replace")
             )
             timeout_message = f"Command timed out after {timeout}s"
+            if cleanup_note:
+                timeout_message += "\n" + cleanup_note
             return ExecResult(
                 stdout=bytes(stdout_chunks).decode("utf-8", errors="replace"),
                 stderr=(captured_stderr + "\n" + timeout_message).lstrip("\n"),
@@ -262,10 +297,22 @@ class LocalEnvironment:
                 duration_ms=int((time.monotonic() - start) * 1000),
                 termination_reason="timeout",
             )
-        except BaseException:
+        except BaseException as exc:
             # Covers Ctrl+C and task cancellation: kill the agent before the
             # exception unwinds, or it keeps running with no parent.
-            await self._terminate(proc, run_as)
+            try:
+                await self._terminate(proc, run_as)
+            except ExecutorIsolationCleanupError as cleanup_error:
+                # Never let the cleanup failure replace or mask the exception
+                # that is unwinding (a cancellation stays a cancellation):
+                # chain it and record it.
+                if isinstance(exc, asyncio.CancelledError):
+                    setattr(exc, CANCELLED_CLEANUP_FAILURE_ATTR, cleanup_error)
+                    logger.error("isolation cleanup failed during cancellation: %s", cleanup_error)
+                else:
+                    logger.error("isolation cleanup failed: %s", cleanup_error)
+                    exc.__context__ = exc.__context__ or cleanup_error
+                    exc.add_note(f"{_ISOLATION_CLEANUP_MARKER}: {cleanup_error}")
             await self._finish_io(io_task)
             raise
         finally:
@@ -273,18 +320,115 @@ class LocalEnvironment:
                 untrack_process_group(proc.pid)
 
     @classmethod
-    async def _terminate(cls, proc, run_as=None) -> None:
-        """Kill the agent; with ``run_as``, also every process of that user."""
+    async def _terminate(cls, proc, run_as=None) -> int | None:
+        """Kill the agent; with ``run_as``, also every process of that user.
+
+        Returns the number of executor-user processes the sweep verified as
+        still alive (0 = clean; None when there was no ``run_as``).  Fails
+        CLOSED: if the sweep raised (its result is UNKNOWN) or reported
+        survivors, :class:`ExecutorIsolationCleanupError` is raised instead of
+        returning, so no timeout, stall or cancellation path can read as a
+        clean cleanup.  ``asyncio.CancelledError`` is never swallowed or
+        converted: the sweep is shielded so a second cancellation cannot skip
+        it, and a cancellation that arrives meanwhile is re-raised as the
+        same cancellation with the cleanup failure, if any, attached to it as
+        ``CANCELLED_CLEANUP_FAILURE_ATTR`` and logged.
+        """
+        if run_as is None:
+            await cls._terminate_group(proc)
+            return None
+
+        group_error: BaseException | None = None
         try:
             await cls._terminate_group(proc)
-        finally:
-            if run_as is not None:
-                from ..role_isolation import kill_user_processes
+        except asyncio.CancelledError as exc:
+            # A second cancellation while the group kill ran: the sweep below
+            # must still happen, then this exact cancellation continues.
+            group_error = exc
+        except Exception:
+            # The sweep must run before any group-kill error propagates.
+            group_error = sys.exc_info()[1]
 
-                # Blocking but bounded; run it off the event loop.  Shielded
-                # so a second cancellation cannot skip the sweep.
-                with contextlib.suppress(Exception):
-                    await asyncio.shield(asyncio.to_thread(kill_user_processes, run_as))
+        cleanup_error = await cls._sweep_executor_user(run_as)
+        if group_error is not None:
+            if cleanup_error is not None:
+                logger.error("isolation cleanup failed during termination: %s", cleanup_error)
+                setattr(group_error, CANCELLED_CLEANUP_FAILURE_ATTR, cleanup_error)
+            raise group_error
+        if cleanup_error is not None:
+            logger.error("isolation cleanup failed: %s", cleanup_error)
+            raise cleanup_error
+        return 0
+
+    @staticmethod
+    async def _sweep_executor_user(run_as) -> ExecutorIsolationCleanupError | None:
+        """Run the executor-user sweep; return the cleanup failure, or None.
+
+        Blocking but bounded; run off the event loop.  Shielded so a second
+        cancellation cannot skip it -- and if one arrives while the sweep
+        runs, this coroutine keeps waiting for the sweep's real outcome,
+        attaches the failure (if any) to that ``CancelledError`` and re-raises
+        it, so the cancellation stays a cancellation AND the result is never
+        discarded.  Never raises for a failed or unknown sweep otherwise:
+        the caller decides how to surface it.
+        """
+        from ..role_isolation import kill_user_processes
+
+        inner = asyncio.ensure_future(asyncio.to_thread(kill_user_processes, run_as))
+        try:
+            remaining = await asyncio.shield(inner)
+        except asyncio.CancelledError as cancel:
+            # The shield was cancelled; the sweep itself was not.  Wait for it
+            # (bounded by kill_user_processes' own timeout) and carry its result.
+            cleanup_error = await LocalEnvironment._await_sweep_outcome(inner, run_as)
+            if cleanup_error is not None:
+                logger.error("isolation cleanup failed during cancellation: %s", cleanup_error)
+                setattr(cancel, CANCELLED_CLEANUP_FAILURE_ATTR, cleanup_error)
+            raise
+        except ExecutorIsolationError as exc:
+            # Unknown result: never a clean sweep.
+            return ExecutorIsolationCleanupError(
+                f"executor-user sweep could not verify its result after the episode "
+                f"was terminated: {exc}",
+                cause=exc,
+            )
+        if remaining:
+            return ExecutorIsolationCleanupError(
+                f"{remaining} executor-user process(es) of uid {run_as.uid} are still "
+                "alive after the episode was terminated",
+                remaining=remaining,
+            )
+        return None
+
+    @staticmethod
+    async def _await_sweep_outcome(inner: asyncio.Future, run_as) -> ExecutorIsolationCleanupError | None:
+        """Resolve the shielded sweep future after a cancellation; never raise."""
+        try:
+            remaining = await inner
+        except ExecutorIsolationError as exc:
+            return ExecutorIsolationCleanupError(
+                f"executor-user sweep could not verify its result after the episode "
+                f"was terminated: {exc}",
+                cause=exc,
+            )
+        except asyncio.CancelledError:
+            # The inner future itself was cancelled (loop shutdown): unknown.
+            return ExecutorIsolationCleanupError(
+                "executor-user sweep was cancelled before it could verify its result",
+                cause=None,
+            )
+        except Exception as exc:  # noqa: BLE001 - any other failure is still a failure
+            return ExecutorIsolationCleanupError(
+                f"executor-user sweep raised {type(exc).__name__} before it could verify its result",
+                cause=exc,
+            )
+        if remaining:
+            return ExecutorIsolationCleanupError(
+                f"{remaining} executor-user process(es) of uid {run_as.uid} are still "
+                "alive after the episode was terminated",
+                remaining=remaining,
+            )
+        return None
 
     @staticmethod
     async def _terminate_group(proc) -> None:
@@ -304,6 +448,25 @@ class LocalEnvironment:
             # Cancelled again mid-wait: fall back to the blocking sweep so the
             # agent cannot outlive us.
             kill_process_group(proc.pid)
+
+    @classmethod
+    async def _terminate_note(cls, proc, run_as) -> str:
+        """``_terminate`` for a result-returning path: the cleanup failure as text.
+
+        A timeout or stall returns an ``ExecResult`` rather than raising, so
+        the isolation-cleanup failure is rendered into the result's stderr
+        (which the adapter persists as the episode's error) instead of being
+        dropped or turned into an exception that hides the timeout itself.
+        """
+        try:
+            await cls._terminate(proc, run_as)
+        except ExecutorIsolationCleanupError as cleanup_error:
+            return cls._cleanup_note(cleanup_error)
+        return ""
+
+    @staticmethod
+    def _cleanup_note(cleanup_error: ExecutorIsolationCleanupError) -> str:
+        return f"{_ISOLATION_CLEANUP_MARKER}: {cleanup_error}"
 
     @staticmethod
     async def _finish_io(io_task: asyncio.Task[None] | None) -> None:
