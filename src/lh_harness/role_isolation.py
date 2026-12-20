@@ -55,7 +55,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Callable, Iterable, Mapping
 
 from .mcp_profiles import GATEWAY_KEY_ENV, scrub_foreign_gateway_keys
 
@@ -753,7 +753,11 @@ def _acquire_lock(uid: int) -> int:
     return fd
 
 
-def sweep_after_worker_exit(*, wait_seconds: float = 30.0) -> threading.Thread | None:
+def sweep_after_worker_exit(
+    *,
+    wait_seconds: float = 30.0,
+    on_result: Callable[[str, int | None], None] | None = None,
+) -> threading.Thread | None:
     """Supervisor side: after signalling a worker, sweep its executor user.
 
     A worker killed with SIGKILL cannot sweep for itself, and a process its
@@ -761,6 +765,15 @@ def sweep_after_worker_exit(*, wait_seconds: float = 30.0) -> threading.Thread |
     waits (in a daemon thread) until no worker holds the executor-user lock,
     then holds the lock while it kills every process of that user, so it can
     never kill the executor of a worker that is still running.
+
+    Returns the sweep thread, or None when there is no executor user to sweep
+    (none configured, non-Linux, or the executor user is this process).
+    ``on_result(state, remaining)`` reports the sweep's outcome to the caller
+    that needs it: ``"clean"`` (verified zero), ``"survivors"`` (``remaining``
+    processes left), ``"unknown"`` (the sweep could not verify its result --
+    never a clean sweep), ``"failed"`` (the sweep raised), ``"timeout"``
+    (the worker's lock was never released), or ``"unavailable"`` (the lock
+    file could not be opened).  Only ``"clean"`` is a completed cleanup.
     """
     spec = configured_executor_user()
     if spec is None or not sys.platform.startswith("linux"):
@@ -771,6 +784,13 @@ def sweep_after_worker_exit(*, wait_seconds: float = 30.0) -> threading.Thread |
         return None
     if identity.uid in {0, _euid()}:
         return None
+
+    def _report(state: str, remaining: int | None = None) -> None:
+        if on_result is not None:
+            try:
+                on_result(state, remaining)
+            except Exception:  # noqa: BLE001 - reporting must not kill the sweep thread
+                logger.warning("executor sweep result callback raised; outcome was %s", state)
 
     def _worker() -> None:
         import fcntl
@@ -783,6 +803,7 @@ def sweep_after_worker_exit(*, wait_seconds: float = 30.0) -> threading.Thread |
                 0o600,
             )
         except OSError:
+            _report("unavailable")
             return
         try:
             while True:
@@ -791,16 +812,19 @@ def sweep_after_worker_exit(*, wait_seconds: float = 30.0) -> threading.Thread |
                     break
                 except OSError:
                     if time.monotonic() >= deadline:
+                        _report("timeout")
                         return
                     time.sleep(0.1)
             try:
                 remaining = kill_user_processes(identity)
             except ExecutorSweepError as exc:
                 # Unknown, not clean: the supervisor must not read this as a
-                # verified sweep.  Still only logged: this runs in a thread.
+                # verified sweep.
                 logger.error("executor sweep after worker exit could not verify its result: %s", exc)
+                _report("unknown")
             except Exception as exc:  # noqa: BLE001 - best effort, never raise in a thread
                 logger.warning("executor sweep after worker exit failed: %s", type(exc).__name__)
+                _report("failed")
             else:
                 if remaining:
                     logger.error(
@@ -808,6 +832,7 @@ def sweep_after_worker_exit(*, wait_seconds: float = 30.0) -> threading.Thread |
                         remaining,
                         identity.uid,
                     )
+                _report("survivors" if remaining else "clean", remaining)
         finally:
             os.close(fd)
 
