@@ -109,6 +109,24 @@ _ENV_NAME_VALUE_RE = re.compile(
     + rf")\b\s*[=:]\s*){_QUOTED_OR_BARE_VALUE}"
 )
 
+# Per-role gateway keys are open-ended: ``role_gateway_key_env_names`` builds
+# ``LH_HARNESS_MCP_GATEWAY_KEY_<ROLE>`` for any internal role name, so a list
+# of known names can never be complete.  This prefix rule masks the value of
+# every such assignment; the word boundaries keep a name that merely contains
+# the prefix (``MY_LH_HARNESS_MCP_GATEWAY_KEY_X``) an ordinary variable.
+GATEWAY_KEY_NAME_PREFIX = "LH_HARNESS_MCP_GATEWAY_KEY"
+_GATEWAY_KEY_NAME_PATTERN = rf"\b{re.escape(GATEWAY_KEY_NAME_PREFIX)}(?:_[A-Z0-9]+)*\b"
+_GATEWAY_KEY_NAME_RE = re.compile(_GATEWAY_KEY_NAME_PATTERN)
+_GATEWAY_KEY_ASSIGNMENT_RE = re.compile(
+    rf"({_GATEWAY_KEY_NAME_PATTERN}\s*[=:]\s*){_QUOTED_OR_BARE_VALUE}"
+)
+
+
+def is_gateway_key_name(name: object) -> bool:
+    """True when ``name`` is a ``LH_HARNESS_MCP_GATEWAY_KEY`` or ``..._<ROLE>`` variable."""
+    return isinstance(name, str) and _GATEWAY_KEY_NAME_RE.fullmatch(name) is not None
+
+
 # Generic catch-all: unbroken hex of 32+ chars. Runs last.
 _LONG_HEX_RE = re.compile(r"(?<![0-9A-Za-z])[0-9a-fA-F]{32,}(?![0-9A-Za-z])")
 
@@ -129,6 +147,7 @@ def redact_text(text: str) -> str:
         lambda match: f"{match.group(1)}{REDACTED}", value
     )
     value = _ENV_NAME_VALUE_RE.sub(lambda match: f"{match.group(1)}{REDACTED}", value)
+    value = _GATEWAY_KEY_ASSIGNMENT_RE.sub(lambda match: f"{match.group(1)}{REDACTED}", value)
     value = _LONG_HEX_RE.sub(REDACTED, value)
     return value
 
