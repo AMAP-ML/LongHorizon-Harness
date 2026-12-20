@@ -199,14 +199,36 @@ def foreign_gateway_key_env_names(role: str | None, environ) -> tuple[str, ...]:
     )
 
 
-def scrub_foreign_gateway_keys(environ, role: str | None) -> dict[str, str]:
-    """Copy of ``environ`` without any other role's ``LH_HARNESS_MCP_GATEWAY_KEY_*``.
+def role_has_own_gateway_key(role: str | None, environ) -> bool:
+    """True when one of ``role``'s own ``LH_HARNESS_MCP_GATEWAY_KEY_<ROLE>`` is set."""
+    return any(str(name) in environ for name in role_gateway_key_env_names(role))
 
-    The shared key and ``role``'s own role-specific key are kept; with no
-    role, every role-specific key is removed.
+
+def gateway_key_scrub_needed(environ) -> bool:
+    """True when a role's child must get an explicitly scrubbed environment.
+
+    That is whenever a role-specific key is in play: another role's key
+    must not reach the child, and once the role's own key is selected the
+    shared key is a foreign credential too.  With only the shared key set
+    (the legacy single-key configuration) the environment needs no scrub.
     """
-    foreign = set(foreign_gateway_key_env_names(role, environ))
-    return {key: value for key, value in environ.items() if key not in foreign}
+    return any(str(name).startswith(ROLE_GATEWAY_KEY_PREFIX) for name in environ)
+
+
+def scrub_foreign_gateway_keys(environ, role: str | None) -> dict[str, str]:
+    """Copy of ``environ`` holding only the gateway keys ``role`` may use.
+
+    Every other role's ``LH_HARNESS_MCP_GATEWAY_KEY_*`` is removed.  When
+    ``role`` has its own role-specific key, the shared
+    ``LH_HARNESS_MCP_GATEWAY_KEY`` is removed too: the role then authenticates
+    with its own key, and the shared key may be exactly what another role
+    (the auditor, say) authenticates with, so it is a foreign credential.
+    With no role, every role-specific key is removed and the shared key kept.
+    """
+    drop = set(foreign_gateway_key_env_names(role, environ))
+    if role_has_own_gateway_key(role, environ):
+        drop.add(GATEWAY_KEY_ENV)
+    return {key: value for key, value in environ.items() if key not in drop}
 
 
 def _extra_gateway_headers() -> dict[str, str]:

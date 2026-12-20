@@ -174,8 +174,15 @@ def test_scrub_keeps_only_own_role_keys(role: str) -> None:
     for name in env:
         if name.startswith(GATEWAY_KEY_ENV + "_"):
             assert name in own, f"{role} child env keeps {name}"
-    assert env[GATEWAY_KEY_ENV] == SHARED
+    # Every role has its own override in this environment, so the shared key
+    # -- which may be another role's credential -- is dropped as well.
+    assert GATEWAY_KEY_ENV not in env
     assert env["PATH"] == "/usr/bin"
+
+
+def test_scrub_keeps_shared_key_when_the_role_has_no_override() -> None:
+    env = scrub_foreign_gateway_keys({GATEWAY_KEY_ENV: SHARED, "PATH": "/usr/bin"}, "cli_executor")
+    assert env == {GATEWAY_KEY_ENV: SHARED, "PATH": "/usr/bin"}
 
 
 def test_executor_never_sees_any_auditor_key() -> None:
@@ -188,6 +195,80 @@ def test_executor_never_sees_any_auditor_key() -> None:
 def test_scrub_without_role_drops_every_role_key() -> None:
     env = scrub_foreign_gateway_keys(_env_with_all_keys(), None)
     assert sorted(k for k in env if k.startswith(GATEWAY_KEY_ENV)) == [GATEWAY_KEY_ENV]
+
+
+# --- partial configuration: shared key + executor override, no auditor override
+#
+# With shared=S and only LH_HARNESS_MCP_GATEWAY_KEY_EXECUTOR=E set, S is the
+# key the auditor authenticates with.  The executor child must never receive
+# it, on either the run_as path or the plain child_env path.
+
+
+def _partial_config_env() -> dict[str, str]:
+    return {"PATH": "/usr/bin", GATEWAY_KEY_ENV: SHARED, f"{GATEWAY_KEY_ENV}_EXECUTOR": EXECUTOR}
+
+
+@pytest.fixture
+def partial_config(clean_env, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(GATEWAY_KEY_ENV, SHARED)
+    monkeypatch.setenv(f"{GATEWAY_KEY_ENV}_EXECUTOR", EXECUTOR)
+
+
+def test_partial_config_shared_key_is_the_auditors_credential(partial_config) -> None:
+    # The premise of the finding: without an auditor override, the auditor
+    # authenticates with the shared key.
+    assert _gateway_key("cli_auditor") == SHARED
+    assert _gateway_key("cli_executor") == EXECUTOR
+
+
+def test_partial_config_scrub_drops_shared_key_for_the_executors_own_env() -> None:
+    env = scrub_foreign_gateway_keys(_partial_config_env(), "cli_executor")
+    assert GATEWAY_KEY_ENV not in env, "the executor's own override is selected; the shared key must go"
+    assert SHARED not in env.values()
+    assert env[f"{GATEWAY_KEY_ENV}_EXECUTOR"] == EXECUTOR
+    assert env["PATH"] == "/usr/bin"
+
+
+def test_partial_config_executor_child_env_drops_shared_key() -> None:
+    env = role_isolation.executor_child_env(
+        "cli_executor", _partial_config_env(), home="/home/exec", user="exec", tmp_dir="/home/exec/t"
+    )
+    assert GATEWAY_KEY_ENV not in env
+    assert SHARED not in env.values()
+    assert env[f"{GATEWAY_KEY_ENV}_EXECUTOR"] == EXECUTOR
+
+
+def test_partial_config_run_as_executor_child_never_receives_shared_key(partial_config, monkeypatch, tmp_path) -> None:
+    fake = _FakeIsolation(tmp_path)
+    monkeypatch.setattr(role_isolation, "_ACTIVE", fake)
+    kwargs = _run_adapter_episode(tmp_path, "cli_executor")
+    assert kwargs["run_as"] is fake.identity
+    child_env = kwargs["child_env"]
+    assert child_env is not None
+    assert GATEWAY_KEY_ENV not in child_env
+    assert SHARED not in child_env.values()
+    assert child_env[f"{GATEWAY_KEY_ENV}_EXECUTOR"] == EXECUTOR
+
+
+def test_partial_config_non_run_as_executor_child_never_receives_shared_key(partial_config, tmp_path) -> None:
+    # No active isolation: the adapter must still build a scrubbed child env,
+    # even though no FOREIGN role key is present to trigger the old scrub.
+    kwargs = _run_adapter_episode(tmp_path, "cli_executor")
+    assert kwargs["run_as"] is None
+    child_env = kwargs["child_env"]
+    assert child_env is not None, "the non-run_as path must scrub the executor's child env"
+    assert GATEWAY_KEY_ENV not in child_env
+    assert SHARED not in child_env.values()
+    assert child_env[f"{GATEWAY_KEY_ENV}_EXECUTOR"] == EXECUTOR
+
+
+def test_only_own_override_builds_scrubbed_child_env_on_the_non_run_as_path(clean_env, monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv(f"{GATEWAY_KEY_ENV}_EXECUTOR", EXECUTOR)
+    kwargs = _run_adapter_episode(tmp_path, "cli_executor")
+    child_env = kwargs["child_env"]
+    assert child_env is not None, "the non-run_as path must build a scrubbed env when only the role's override exists"
+    assert GATEWAY_KEY_ENV not in child_env
+    assert child_env[f"{GATEWAY_KEY_ENV}_EXECUTOR"] == EXECUTOR
 
 
 def test_executor_child_env_drops_harness_credentials() -> None:
@@ -277,7 +358,10 @@ def test_episode_child_env_drops_other_roles_keys(role_keys, tmp_path, role) -> 
     assert child_env is not None
     assert f"{GATEWAY_KEY_ENV}_AUDITOR" not in child_env
     assert AUDITOR not in child_env.values()
-    assert child_env[GATEWAY_KEY_ENV] == SHARED
+    # The role's own override is selected, so the shared key is not its
+    # credential and is dropped with the foreign ones.
+    assert GATEWAY_KEY_ENV not in child_env
+    assert SHARED not in child_env.values()
 
 
 def test_codex_references_the_roles_own_key_variable(role_keys, monkeypatch, tmp_path) -> None:

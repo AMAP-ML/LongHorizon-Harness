@@ -13,7 +13,7 @@ from pathlib import PurePath
 
 from .. import role_isolation
 from ..credential_mask import mask_credentials
-from ..mcp_profiles import foreign_gateway_key_env_names, scrub_foreign_gateway_keys
+from ..mcp_profiles import gateway_key_scrub_needed, scrub_foreign_gateway_keys
 from ..environment.base import Environment
 from ..environment.remote_files import write_remote_text
 from ..episode_stats import summarize_episode
@@ -205,9 +205,11 @@ class CommandAgentAdapter:
         if run_as is not None:
             exec_kwargs["run_as"] = run_as
             exec_kwargs["child_env"] = isolation.child_env(role)
-        elif foreign_gateway_key_env_names(role, os.environ) and _env_exec_accepts(env, "child_env"):
+        elif gateway_key_scrub_needed(os.environ) and _env_exec_accepts(env, "child_env"):
             # Another role's LH_HARNESS_MCP_GATEWAY_KEY_<ROLE> never reaches
-            # this role's child.  (An environment wrapper that builds its own
+            # this role's child, and neither does the shared key once this
+            # role's own override is selected (the shared key may be another
+            # role's credential).  (An environment wrapper that builds its own
             # child env -- the auditor's -- does not accept child_env here and
             # starts from scratch anyway.)
             exec_kwargs["child_env"] = scrub_foreign_gateway_keys(os.environ, role)
