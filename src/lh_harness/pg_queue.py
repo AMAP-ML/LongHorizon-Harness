@@ -818,6 +818,7 @@ class PgQueueStore:
         *,
         not_before: float | None = None,
         wait_reason: str | None = None,
+        fallback_trio: str | None = None,
         name_suffix: str = "",
         interrupted_run: str | None = None,
         continue_branch: bool | None = None,
@@ -884,7 +885,7 @@ class PgQueueStore:
             task=entry.task,
             workspace=entry.workspace,
             max_rounds=entry.max_rounds,
-            trio=entry.trio,
+            trio=fallback_trio or entry.trio,
             priority=entry.priority,
             requested_by=entry.requested_by,
             # Like the file store (task 233): a retried continuation task

@@ -442,3 +442,35 @@ def test_project_config_validates_quota_backoff_minutes() -> None:
     for bad in ([], [-1], ["30"], 30, [True]):
         with pytest.raises(ProjectConfigError, match="quota_backoff_minutes"):
             _flatten_queue_table({"capacity": {"quota_backoff_minutes": bad}})
+
+
+def test_quota_route(env):
+    root, store, supervisor, clock, make = env
+    config = _config(quota_fallbacks={"kimi": "qwen"})
+    config["trios"]["qwen"] = dict(config["trios"]["kimi"], model="local")
+    supervisor.fail_with = ConnectionError("provider 429 Too Many Requests")
+    entry = _enqueue(store)
+    asyncio.run(make(config).tick())
+    [retry] = _pending(store)
+    assert retry.retry_of == entry.queue_id and retry.trio == "qwen"
+    assert retry.not_before is None and retry.attempt == 2
+    assert _requeued_events(root)[-1]["to_trio"] == "qwen"
+
+
+def test_route_guards(env):
+    root, store, supervisor, clock, make = env
+    entry = _enqueue(store)
+    table = _flatten_queue_table({"capacity": {"quota_fallbacks": {"kimi": "qwen"}}})
+    config = _config(**queue_config_from_config({"queue": table})["capacity"])
+    config["trios"]["qwen"] = dict(config["trios"]["kimi"], model="local")
+    for key, value in (("mcp_profile", "other"), ("executor_model", "pin"), ("model", None)):
+        bad = dict(config, trios=dict(config["trios"], qwen=dict(config["trios"]["qwen"], **{key: value})))
+        assert make(bad)._quota_route(entry, "provider_quota") is None
+    route = make(config)._quota_route
+    assert route(entry, "provider_quota") == "qwen"
+    assert route(entry, "timeout") is None
+    for key, value in (("roles", {"executor": {"model": "special"}}), ("model", "pin"), ("attempt", 2)):
+        old = getattr(entry, key)
+        setattr(entry, key, value)
+        assert route(entry, "provider_quota") is None
+        setattr(entry, key, old)

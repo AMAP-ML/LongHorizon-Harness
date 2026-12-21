@@ -250,6 +250,7 @@ _QUEUE_CAPACITY_KEYS = {
     "key_health_url",
     "poll_seconds",
     "max_retries",
+    "quota_fallbacks",
     "quota_backoff_minutes",
 }
 # ``[queue] node_max_runs`` — the node-wide active-run ceiling the fleet
@@ -886,6 +887,14 @@ def _flatten_queue_table(queue: dict[str, Any]) -> dict[str, Any]:
         # If present but not int, raise error
         if "max_retries" in capacity:
             raise ProjectConfigError("[queue.capacity].max_retries must be an integer")
+    if "quota_fallbacks" in capacity:
+        routes = capacity["quota_fallbacks"]
+        if not isinstance(routes, dict) or any(
+            not isinstance(dst, str) or not dst.strip() or not src.strip() or src == dst
+            for src, dst in routes.items()
+        ):
+            raise ProjectConfigError("[queue.capacity].quota_fallbacks must map distinct trio names")
+        normalized_capacity["quota_fallbacks"] = dict(routes)
     if "quota_backoff_minutes" in capacity:
         raw_backoff = capacity["quota_backoff_minutes"]
         backoff_ok = (

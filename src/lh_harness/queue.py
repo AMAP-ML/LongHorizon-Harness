@@ -1350,6 +1350,8 @@ def queue_config_from_config(config: dict[str, Any]) -> dict[str, Any]:
         # `requeue` reads this so a configured cap actually bounds retries;
         # dropping it here would silently reset every deployment to the default.
         normalized_capacity["max_retries"] = max(0, capacity["max_retries"])
+    if isinstance(capacity.get("quota_fallbacks"), dict):
+        normalized_capacity["quota_fallbacks"] = dict(capacity["quota_fallbacks"])
     backoff = normalize_quota_backoff_minutes(capacity.get("quota_backoff_minutes"))
     if backoff is not None:
         normalized_capacity["quota_backoff_minutes"] = backoff
@@ -1874,6 +1876,7 @@ class QueueStore:
         *,
         not_before: float | None = None,
         wait_reason: str | None = None,
+        fallback_trio: str | None = None,
         name_suffix: str = "",
         interrupted_run: str | None = None,
         continue_branch: bool | None = None,
@@ -1940,7 +1943,7 @@ class QueueStore:
             task=entry.task,
             workspace=entry.workspace,
             max_rounds=entry.max_rounds,
-            trio=entry.trio,
+            trio=fallback_trio or entry.trio,
             priority=entry.priority,
             requested_by=entry.requested_by,
             branch=entry.branch,

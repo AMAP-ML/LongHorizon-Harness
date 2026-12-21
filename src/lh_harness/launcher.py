@@ -2577,6 +2577,28 @@ class Launcher:
         parts.append(reason)
         return " | ".join(part for part in parts if part)
 
+    def _quota_route(self, entry: QueueEntry, cause: str) -> str | None:
+        """One hop on an operator-approved edge. Never remap pinned work."""
+        if cause not in _BACKOFF_CAUSES or entry.attempt != 1 or entry.model or entry.roles:
+            return None
+        capacity = self._config.get("capacity", {})
+        routes = capacity.get("quota_fallbacks")
+        target = routes.get(entry.trio) if isinstance(routes, dict) else None
+        if not isinstance(target, str) or not target or target == entry.trio:
+            return None
+        trios = self._config.get("trios", {})
+        source, dest = trios.get(entry.trio), trios.get(target)
+        if not source or not dest or not capacity.get(f"{target}_max", 0):
+            return None
+        if _trio_role_overrides(source) or _trio_role_overrides(dest):
+            return None
+        if any(source.get(key) != dest.get(key) for key in
+               ("agent", "mcp_profile", "auditor_mcp_profile")):
+            return None
+        if not dest.get("model") or dest["model"] == source.get("model"):
+            return None
+        return target
+
     def _handle_retry(self, failed_entry: QueueEntry, cause: str) -> None:
         """Create a successor entry for a retryably-failed entry.
 
@@ -2587,7 +2609,13 @@ class Launcher:
         """
         try:
             backoff = self._quota_backoff(failed_entry, cause)
-            if backoff is None:
+            target = self._quota_route(failed_entry, backoff[1]) if backoff else None
+            if target:
+                backoff = None
+                successor = self.queue_store.requeue(
+                    failed_entry.queue_id, cause, fallback_trio=target,
+                )
+            elif backoff is None:
                 successor = self.queue_store.requeue(failed_entry.queue_id, cause)
             else:
                 # Provider quota / rate limit: the successor waits out the
@@ -2607,6 +2635,8 @@ class Launcher:
                     "cause": cause,
                     "attempt": successor.attempt,
                 }
+                if target:
+                    payload.update(from_trio=failed_entry.trio, to_trio=target)
                 if backoff is not None:
                     payload["not_before"] = backoff[0]
                     payload["not_before_utc"] = _format_utc(backoff[0])
