@@ -111,6 +111,48 @@ def test_sealed_control_plane_secret_is_masked(clean_secret_env, monkeypatch) ->
     assert out == "Authorization: Bearer [REDACTED:LH_HARNESS_WEB_TOKEN]"
 
 
+# --- LH_HARNESS_MCP_GATEWAY_KEY_<ROLE>: every role name, listed or not ---------
+
+CUSTOM_ROLE_KEY = "LH_HARNESS_MCP_GATEWAY_KEY_SECURITY_AUDITOR"
+CUSTOM_ROLE_VALUE = "custom-role-gateway-key-placeholder-value"
+
+
+def test_custom_role_gateway_key_value_is_masked(clean_secret_env) -> None:
+    # The role list is open-ended; a variable the known-names list has never
+    # heard of is still a held secret when the harness holds its value.
+    from lh_harness.experience.redact import SECRET_ENV_VAR_NAMES
+
+    assert CUSTOM_ROLE_KEY not in SECRET_ENV_VAR_NAMES
+    clean_secret_env(CUSTOM_ROLE_KEY, CUSTOM_ROLE_VALUE)
+    out = mask_credentials(f"child printed {CUSTOM_ROLE_VALUE} in its trajectory")
+    assert CUSTOM_ROLE_VALUE not in out
+    assert out == f"child printed [REDACTED:{CUSTOM_ROLE_KEY}] in its trajectory"
+
+
+def test_custom_role_gateway_key_sealed_value_is_masked(clean_secret_env, monkeypatch) -> None:
+    # Sealed out of os.environ into the control-plane store: still held, still masked.
+    from lh_harness import caller_auth
+
+    monkeypatch.setattr(caller_auth, "_CAPTURED_SECRETS", {CUSTOM_ROLE_KEY: CUSTOM_ROLE_VALUE})
+    out = mask_credentials(f"env {CUSTOM_ROLE_KEY}={CUSTOM_ROLE_VALUE}")
+    assert CUSTOM_ROLE_VALUE not in out
+    assert out == f"env {CUSTOM_ROLE_KEY}=[REDACTED:{CUSTOM_ROLE_KEY}]"
+
+
+def test_gateway_key_name_discovery_keeps_the_word_boundary(clean_secret_env, monkeypatch) -> None:
+    # Only a name that IS a gateway key variable is discovered; one that
+    # merely contains the prefix mid-word stays an ordinary variable.
+    from lh_harness import caller_auth
+    from lh_harness.credential_mask import held_secret_names
+
+    clean_secret_env("MY_LH_HARNESS_MCP_GATEWAY_KEY_SECURITY_AUDITOR", "mid-word-value-0123456789")
+    monkeypatch.setattr(caller_auth, "_CAPTURED_SECRETS", {})
+    assert "MY_LH_HARNESS_MCP_GATEWAY_KEY_SECURITY_AUDITOR" not in held_secret_names()
+    assert "mid-word-value-0123456789" in mask_credentials("v=mid-word-value-0123456789")
+    clean_secret_env(CUSTOM_ROLE_KEY, CUSTOM_ROLE_VALUE)
+    assert CUSTOM_ROLE_KEY in held_secret_names()
+
+
 # --- rule (b): token shapes, with or without an env var ---------------------
 
 

@@ -530,3 +530,174 @@ def test_task_file_reader_is_bounded(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="too large"):
         _read_task(f"@{task}")
+
+
+# -- run-end executor isolation cleanup (consequential to findings 4/5) ---------
+#
+# ``role_isolation.deactivate()`` now fails closed (it raises
+# ``ExecutorIsolationError`` when the run-end sweep or file removal could not be
+# verified).  It runs in a ``finally`` of the worker, so a naive call there would
+# REPLACE the run's own exception with the cleanup failure and hide why the run
+# ended.  The guard keeps both: the in-flight exception propagates with the
+# cleanup failure attached, and only when nothing is in flight does the cleanup
+# failure itself propagate.
+
+
+def _patched_role_isolation(monkeypatch: pytest.MonkeyPatch, deactivate):
+    """Replace ``deactivate()`` on the real module and return that module."""
+    from lh_harness import role_isolation
+
+    monkeypatch.setattr(role_isolation, "deactivate", deactivate)
+    return role_isolation
+
+
+def test_run_end_cleanup_failure_does_not_mask_the_run_exception(monkeypatch, caplog, capsys) -> None:
+    """An exception in flight propagates unmasked; the cleanup failure is attached."""
+    from lh_harness import role_isolation
+
+    cleanup_failure = role_isolation.ExecutorIsolationError(
+        "executor-user cleanup failed at run end: 2 survived"
+    )
+    calls: list[str] = []
+
+    def failing_deactivate() -> None:
+        calls.append("deactivate")
+        raise cleanup_failure
+
+    monkeypatch.setattr(role_isolation, "deactivate", failing_deactivate)
+
+    def worker() -> None:
+        try:
+            raise ValueError("run failed: agent crashed")
+        except BaseException as exc:
+            cli._deactivate_role_isolation(exc)
+            raise
+
+    with pytest.raises(ValueError, match="agent crashed") as excinfo:
+        worker()
+
+    assert calls == ["deactivate"]
+    # Attached to the run's own exception (the finding-5 recording), and -- on
+    # Python 3.11+ -- carried as a note so the traceback itself shows it.
+    assert getattr(excinfo.value, cli.LH_ISOLATION_CLEANUP_ERROR_ATTR) is cleanup_failure
+    assert any("executor-user cleanup failed at run end" in n for n in getattr(excinfo.value, "__notes__", []))
+    # The cleanup failure did not cause the run's error: the in-flight exception's
+    # own context chain is not rewritten to pretend it did.
+    assert excinfo.value.__context__ is None
+    # The failure is recorded, not just attached: a reader of the console log
+    # and of stderr sees that the executor user was not verified clean.
+    assert any("executor-user cleanup failed at run end" in r.getMessage() for r in caplog.records)
+    assert any(r.levelname == "ERROR" for r in caplog.records)
+    assert "executor isolation cleanup failed at run end: executor-user cleanup failed at run end" in capsys.readouterr().err
+
+
+def test_run_end_cleanup_failure_propagates_when_nothing_is_in_flight(monkeypatch) -> None:
+    """With no exception in flight the cleanup failure propagates (fail closed)."""
+    from lh_harness import role_isolation
+
+    cleanup_failure = role_isolation.ExecutorIsolationError(
+        "executor-user cleanup failed at run end: 2 survived"
+    )
+
+    def failing_deactivate() -> None:
+        raise cleanup_failure
+
+    _patched_role_isolation(monkeypatch, failing_deactivate)
+
+    with pytest.raises(role_isolation.ExecutorIsolationError, match="2 survived"):
+        cli._deactivate_role_isolation(None)
+
+
+def test_run_end_cleanup_success_is_silent(monkeypatch) -> None:
+    """A verified clean cleanup neither raises nor records a failure."""
+    calls: list[str] = []
+
+    _patched_role_isolation(monkeypatch, lambda: calls.append("deactivate"))
+
+    cli._deactivate_role_isolation(None)
+    cli._deactivate_role_isolation(ValueError("in flight"))
+
+    assert calls == ["deactivate", "deactivate"]
+
+
+def test_run_end_cleanup_only_tolerates_the_isolation_error_type(monkeypatch) -> None:
+    """An unexpected error from ``deactivate()`` is never swallowed in either branch."""
+    unexpected = OSError("helper vanished")
+
+    def exploding_deactivate() -> None:
+        raise unexpected
+
+    _patched_role_isolation(monkeypatch, exploding_deactivate)
+
+    with pytest.raises(OSError, match="helper vanished"):
+        cli._deactivate_role_isolation(None)
+    in_flight = ValueError("run failed: agent crashed")
+    with pytest.raises(OSError, match="helper vanished"):
+        cli._deactivate_role_isolation(in_flight)
+    # The unexpected error was not recorded as an isolation cleanup failure.
+    assert not hasattr(in_flight, cli.LH_ISOLATION_CLEANUP_ERROR_ATTR)
+
+
+def test_run_command_finally_uses_the_guard_for_deactivate() -> None:
+    """The run-end ``finally`` of ``_run_command`` goes through the guard, not a bare ``deactivate()``."""
+    import inspect
+
+    source = inspect.getsource(cli._run_command)
+    assert "role_isolation.deactivate()" not in source
+    assert "_deactivate_role_isolation(" in source
+
+
+def test_run_end_guard_in_a_finally_keeps_the_in_flight_exception(monkeypatch, capsys) -> None:
+    """The real ``_run_command`` shape: ``except: raise`` + ``finally``.
+
+    The guard is called with no argument from the ``finally``, so it must read
+    the in-flight exception from ``sys.exc_info()`` itself.  Driven through the
+    same try/except/raise/finally shape as the run command, the run's own
+    exception comes out (not the cleanup failure), the cleanup failure rides on
+    it, and the run summary still ran in between (the ``finally`` body after
+    the guard is reached).
+    """
+    from lh_harness import role_isolation
+
+    def failing_deactivate() -> None:
+        raise role_isolation.ExecutorIsolationError("executor-user cleanup failed at run end: 1 survived")
+
+    monkeypatch.setattr(role_isolation, "deactivate", failing_deactivate)
+    order: list[str] = []
+
+    def run_command_shape() -> None:
+        try:
+            raise ValueError("worker failed: agent crashed")
+        except BaseException as exc:
+            order.append(f"supervisor failed: {exc}")
+            raise
+        finally:
+            cli._deactivate_role_isolation()
+            order.append("summary")
+
+    with pytest.raises(ValueError, match="agent crashed") as excinfo:
+        run_command_shape()
+
+    assert type(excinfo.value) is ValueError
+    assert order == ["supervisor failed: worker failed: agent crashed", "summary"]
+    assert isinstance(getattr(excinfo.value, cli.LH_ISOLATION_CLEANUP_ERROR_ATTR), role_isolation.ExecutorIsolationError)
+    assert "executor isolation cleanup failed at run end" in capsys.readouterr().err
+
+
+def test_run_end_guard_in_a_finally_without_an_in_flight_exception_fails_closed(monkeypatch) -> None:
+    """Same shape, no exception in flight: the cleanup failure is what propagates."""
+    from lh_harness import role_isolation
+
+    def failing_deactivate() -> None:
+        raise role_isolation.ExecutorIsolationError("executor-user cleanup failed at run end: 1 survived")
+
+    monkeypatch.setattr(role_isolation, "deactivate", failing_deactivate)
+
+    def run_command_shape() -> None:
+        try:
+            return "ok"
+        finally:
+            cli._deactivate_role_isolation()
+
+    with pytest.raises(role_isolation.ExecutorIsolationError, match="1 survived"):
+        run_command_shape()

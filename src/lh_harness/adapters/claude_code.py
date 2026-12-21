@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import os
@@ -8,6 +9,7 @@ import shlex
 from pathlib import Path
 from typing import Any
 
+from .. import role_isolation
 from ..agent_logs import visible_output as extract_claude_visible_output
 from ..agent_registry import normalise_reasoning_effort
 from ..auditor_env import build_auditor_subprocess_env
@@ -103,7 +105,7 @@ class ClaudeCodeAdapter(CommandAgentAdapter):
         # was requested, the built-in "graphify" profile is used.  An explicit
         # mcp_config path still wins over the generated config, exactly as
         # before.
-        if run_id and run_dir and gateway_configured():
+        if run_id and run_dir and gateway_configured(role):
             profile_name = mcp_profile or GRAPHIFY_PROFILE
             try:
                 profile = resolve_profile(
@@ -154,6 +156,19 @@ class ClaudeCodeAdapter(CommandAgentAdapter):
                 "put task files inside the run workspace instead."
             )
 
+        isolation = role_isolation.current()
+        # With an executor user, the executor reads its own MCP config from a
+        # copy in its per-run directory (the run directory is private to the
+        # harness); prepare_executor_files refreshes the copy per episode.
+        self._executor_mcp_source: str | None = None
+        if (
+            isolation is not None
+            and generated_mcp_path
+            and role_isolation.is_workspace_writer_role(role)
+        ):
+            self._executor_mcp_source = generated_mcp_path
+            generated_mcp_path = isolation.executor_path("mcp", f"{role}.mcp.json")
+
         if is_auditor_role(role):
             env_parts.extend(
                 [
@@ -162,7 +177,14 @@ class ClaudeCodeAdapter(CommandAgentAdapter):
                     "PAGER=cat",
                 ]
             )
-            for key, value in policy.env_overrides.items():
+            auditor_env_overrides = dict(policy.env_overrides)
+            if isolation is not None:
+                # The workspace belongs to the executor user; git run by the
+                # auditor must still accept it.
+                auditor_env_overrides = role_isolation.git_safe_directory_overrides(
+                    auditor_env_overrides, [str(isolation.workspace)]
+                )
+            for key, value in auditor_env_overrides.items():
                 if value is not None:
                     env_parts.append(f"{key}={shlex.quote(value)}")
 
@@ -228,6 +250,17 @@ class ClaudeCodeAdapter(CommandAgentAdapter):
             workspace_path=workspace_path,
             visible_output_parser=extract_claude_visible_output,
             hidden_paths=hidden_paths,
+        )
+
+    async def prepare_executor_files(self, isolation) -> None:
+        source = self._executor_mcp_source
+        if not source or not self.computer_mcp_configured:
+            return
+        data = Path(source).read_bytes()
+        await asyncio.to_thread(
+            isolation.write_as_executor,
+            isolation.executor_path("mcp", f"{self.role}.mcp.json"),
+            data,
         )
 
     def episode_env(self, label: str) -> dict[str, str]:

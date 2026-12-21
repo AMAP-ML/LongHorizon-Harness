@@ -8,7 +8,7 @@ import shlex
 from ..types import DEFAULT_CODEX_MODEL, DEFAULT_TMP_DIR, DEFAULT_WORKSPACE_PATH
 from ..agent_logs import visible_output as extract_codex_visible_output
 from ..agent_registry import normalise_reasoning_effort
-from ..mcp_profiles import _normalise_gateway_url, gateway_configured
+from ..mcp_profiles import _normalise_gateway_url, gateway_configured, gateway_key_env_name
 from ..utils.agent_cli import resolve_codex_binary
 from .cli_agent import CommandAgentAdapter
 
@@ -43,7 +43,12 @@ class CodexAdapter(CommandAgentAdapter):
         hidden_paths: tuple[str, ...] = (),
         reasoning_effort: str | None = None,
         gateway_mcp_servers: tuple[str, ...] = (),
+        role: str | None = None,
     ) -> None:
+        # The harness role this adapter serves (None for library callers).  It
+        # selects the role's own gateway key variable and, with an executor
+        # user configured, whether episodes start as that user.
+        self.role = role
         effort = normalise_reasoning_effort(reasoning_effort)
         env_parts: list[str] = []
         if api_key:
@@ -98,8 +103,8 @@ class CodexAdapter(CommandAgentAdapter):
         # (bearer_token_env_var); it must never appear in argv, logs, or files.
         # A static --codex-mcp-config server named "cognizioware" wins over the
         # generated one.
-        if gateway_mcp_servers and gateway_configured() and not static_gateway_server:
-            override = _gateway_mcp_override(gateway_mcp_servers)
+        if gateway_mcp_servers and gateway_configured(role) and not static_gateway_server:
+            override = _gateway_mcp_override(gateway_mcp_servers, role=role)
             command_parts.extend(["-c", shlex.quote(override)])
 
         resolved_add_dirs = list(add_dirs or [])
@@ -168,16 +173,19 @@ def mcp_server_overrides(path: str) -> list[str]:
     ]
 
 
-def _gateway_mcp_override(gateway_mcp_servers: tuple[str, ...]) -> str:
+def _gateway_mcp_override(gateway_mcp_servers: tuple[str, ...], *, role: str | None = None) -> str:
     """Build the `-c mcp_servers.cognizioware=...` override for graphify.
 
-    The override references the gateway key only through its env-var name.
+    The override references the gateway key only through its env-var name:
+    the role's own ``LH_HARNESS_MCP_GATEWAY_KEY_<ROLE>`` when set, else the
+    shared key.  Other roles' key variables are removed from this role's
+    child environment (``CommandAgentAdapter.run_episode``).
     """
     url = _normalise_gateway_url(os.environ.get("LH_HARNESS_MCP_GATEWAY_URL"))
     servers_header = ",".join(gateway_mcp_servers)
     spec = {
         "url": url,
-        "bearer_token_env_var": "LH_HARNESS_MCP_GATEWAY_KEY",
+        "bearer_token_env_var": gateway_key_env_name(role),
         "http_headers": {"x-mcp-servers": servers_header},
     }
     return f"mcp_servers.{_GATEWAY_MCP_SERVER_NAME}={_toml_inline(spec)}"

@@ -13,9 +13,11 @@ Two rules, applied in order:
 (a) the exact value of every secret environment variable the harness holds,
     replaced by ``[REDACTED:<VAR_NAME>]``.  The variable NAMES come from the
     harness's existing list (:data:`lh_harness.experience.redact.SECRET_ENV_VAR_NAMES`,
-    which includes ``GH_TOKEN``); the values are read from ``os.environ`` and
-    from the control-plane secrets :mod:`lh_harness.safe_subprocess` sealed
-    into memory at service startup.  Values shorter than
+    which includes ``GH_TOKEN``) plus every ``LH_HARNESS_MCP_GATEWAY_KEY_<ROLE>``
+    variable actually present (the role list is open-ended); the values are
+    read from ``os.environ`` and from the control-plane secrets
+    :mod:`lh_harness.safe_subprocess` sealed into memory at service startup.
+    Values shorter than
     :data:`MIN_SECRET_LENGTH` are never masked (a short value would be a
     common word and masking it would mangle every transcript).  The JSON-
     escaped spellings of a value (``\"``, ``\\``, control characters, and the
@@ -39,11 +41,12 @@ import os
 import re
 from typing import Any, Iterable, Mapping
 
-from .experience.redact import SECRET_ENV_VAR_NAMES
+from .experience.redact import SECRET_ENV_VAR_NAMES, is_gateway_key_name
 
 __all__ = [
     "GH_TOKEN_MARKER",
     "MIN_SECRET_LENGTH",
+    "held_secret_names",
     "mask_credentials",
     "mask_credentials_bytes",
     "mask_credential_value",
@@ -78,24 +81,43 @@ _X_ACCESS_TOKEN_URL_RE = re.compile(
 )
 
 
+def _sealed_secrets() -> Mapping[str, str]:
+    """The sealed control-plane store (``caller_auth._CAPTURED_SECRETS``)."""
+    from . import caller_auth
+
+    return getattr(caller_auth, "_CAPTURED_SECRETS", {})
+
+
+def held_secret_names() -> set[str]:
+    """Every secret variable name the harness may hold a value for.
+
+    The listed names (:data:`SECRET_ENV_VAR_NAMES`) plus every
+    ``LH_HARNESS_MCP_GATEWAY_KEY_<ROLE>`` variable the environment or the
+    sealed store actually holds: the role list is open-ended, so a custom
+    internal role's key is a held secret even though no list names it.
+    """
+    names = set(SECRET_ENV_VAR_NAMES)
+    for name in (*os.environ, *_sealed_secrets()):
+        if is_gateway_key_name(name):
+            names.add(name)
+    return names
+
+
 def _held_secret_values() -> list[tuple[str, str]]:
-    """``(name, value)`` for every listed secret the harness currently holds.
+    """``(name, value)`` for every secret the harness currently holds.
 
     Values come from the environment and from the sealed control-plane store
     (``caller_auth._CAPTURED_SECRETS``, populated by
     :func:`lh_harness.safe_subprocess.seal_process_environment`).  Only names
-    in :data:`SECRET_ENV_VAR_NAMES` are consulted, so an unlisted variable is
-    never treated as a secret.  Short values are dropped here so rule (a)
+    in :func:`held_secret_names` are consulted -- the listed names and any
+    ``LH_HARNESS_MCP_GATEWAY_KEY_<ROLE>`` variable -- so an unlisted variable
+    is never treated as a secret.  Short values are dropped here so rule (a)
     can never mask a common word.  Never log the result.
     """
-    from . import caller_auth
-
+    sealed = _sealed_secrets()
     held: dict[str, str] = {}
-    for name in SECRET_ENV_VAR_NAMES:
-        value = os.environ.get(name)
-        if not value:
-            captured = getattr(caller_auth, "_CAPTURED_SECRETS", {}).get(name)
-            value = captured if captured else None
+    for name in held_secret_names():
+        value = os.environ.get(name) or sealed.get(name)
         if value and len(value) >= MIN_SECRET_LENGTH:
             held[name] = value
     # Longest value first: when one secret is a substring of another, the

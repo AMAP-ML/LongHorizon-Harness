@@ -991,3 +991,148 @@ def test_resume_rejects_cross_run_or_external_logs_symlinks(
 
     with pytest.raises(ValueError, match="logs path"):
         supervisor.resume("run-1")
+
+
+# --- executor-user sweep on every detected worker disappearance ----------------
+#
+# easybutt0n-17: the lock-gated executor sweep used to run only after a
+# successful kill/killpg.  A worker that was already dead (ProcessLookupError)
+# or died on its own was reconciled without it, so a detached executor process
+# could outlive the run.  Every path that detects the disappearance now starts
+# the sweep and records its outcome in the status; only a verified zero
+# counts as cleanup.  All signals and sweeps below are mocked.
+
+
+class _FakeSweepThread:
+    def __init__(self) -> None:
+        self.started = True
+
+
+def _record_sweeps(monkeypatch, outcome: tuple[str, int | None] | None = None) -> list[dict]:
+    """Replace role_isolation.sweep_after_worker_exit with a recorder.
+
+    ``outcome`` (state, remaining) is delivered through the result callback
+    synchronously, standing in for the sweep thread's eventual result.
+    """
+    calls: list[dict] = []
+
+    def fake_sweep_after_worker_exit(*, wait_seconds: float = 30.0, on_result=None):
+        calls.append({"wait_seconds": wait_seconds, "has_callback": on_result is not None})
+        if outcome is not None:
+            assert on_result is not None, "the supervisor must pass a result callback"
+            on_result(*outcome)
+        return _FakeSweepThread()
+
+    monkeypatch.setattr("lh_harness.role_isolation.sweep_after_worker_exit", fake_sweep_after_worker_exit)
+    return calls
+
+
+def test_signal_process_lookup_error_still_starts_executor_sweep(monkeypatch, tmp_path: Path) -> None:
+    process = _Process()
+    monkeypatch.setattr("lh_harness.supervisor.service.subprocess.Popen", lambda *args, **kwargs: process)
+    monkeypatch.setattr("lh_harness.supervisor.service.os.killpg", lambda *args, **kwargs: (_ for _ in ()).throw(ProcessLookupError()))
+    calls = _record_sweeps(monkeypatch, outcome=("clean", 0))
+    supervisor = RunSupervisor(tmp_path / "runs", workspace_root=tmp_path / "workspace")
+    created = supervisor.create_run(task="vanish")
+
+    with pytest.raises(ValueError, match="no longer running"):
+        supervisor.stop(created["id"])
+    assert calls, "a worker that vanished before the signal must still trigger the executor sweep"
+    status = supervisor.status(created["id"])
+    assert status["executor_sweep"]["state"] == "clean"
+
+
+def test_replayed_signal_process_lookup_error_starts_executor_sweep(monkeypatch, tmp_path: Path) -> None:
+    process = _Process()
+    monkeypatch.setattr("lh_harness.supervisor.service.subprocess.Popen", lambda *args, **kwargs: process)
+    monkeypatch.setattr("lh_harness.supervisor.service.os.killpg", lambda *args, **kwargs: (_ for _ in ()).throw(ProcessLookupError()))
+    calls = _record_sweeps(monkeypatch, outcome=("clean", 0))
+    supervisor = RunSupervisor(tmp_path / "runs", workspace_root=tmp_path / "workspace")
+    created = supervisor.create_run(task="replay into a dead worker")
+    bus = ControlBus(tmp_path / "runs" / created["id"])
+    current = bus.read_status()
+    bus.append("stop", {"signal": "SIGTERM"}, command_id="lifecycle-stop")
+    bus.write_status({**current, "status": "stopping", "requested_action": "stop", "alive": True})
+
+    restarted = RunSupervisor(tmp_path / "runs", workspace_root=tmp_path / "workspace")
+    monkeypatch.setattr(restarted, "_is_alive", lambda _run_id: True)
+    status = restarted.status(created["id"])
+    assert status["alive"] is False
+    assert calls, "the replayed-signal ProcessLookupError path must trigger the executor sweep"
+    assert status["executor_sweep"]["state"] == "clean"
+
+
+def test_dead_worker_poll_starts_executor_sweep_once(monkeypatch, tmp_path: Path) -> None:
+    process = _Process(7)
+    monkeypatch.setattr("lh_harness.supervisor.service.subprocess.Popen", lambda *args, **kwargs: process)
+    calls = _record_sweeps(monkeypatch, outcome=("clean", 0))
+    supervisor = RunSupervisor(tmp_path / "runs", workspace_root=tmp_path / "workspace")
+    created = supervisor.create_run(task="die on my own")
+
+    status = supervisor.status(created["id"])
+    assert status["alive"] is False
+    assert len(calls) == 1, "unexpected worker death must start the executor sweep exactly once"
+    assert status["executor_sweep"]["state"] == "clean"
+    supervisor.status(created["id"])
+    assert len(calls) == 1, "a recorded sweep outcome must not be re-started on every poll"
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected"),
+    [
+        (("survivors", 2), "survivors"),
+        (("unknown", None), "unknown"),
+    ],
+)
+def test_executor_sweep_failure_is_recorded_and_not_verified(monkeypatch, tmp_path: Path, outcome, expected) -> None:
+    process = _Process()
+    monkeypatch.setattr("lh_harness.supervisor.service.subprocess.Popen", lambda *args, **kwargs: process)
+    monkeypatch.setattr("lh_harness.supervisor.service.os.killpg", lambda *args, **kwargs: None)
+    _record_sweeps(monkeypatch, outcome=outcome)
+    supervisor = RunSupervisor(tmp_path / "runs", workspace_root=tmp_path / "workspace")
+    created = supervisor.create_run(task="leave survivors")
+
+    supervisor.stop(created["id"])
+    status = supervisor.status(created["id"])
+    sweep = status["executor_sweep"]
+    assert sweep["state"] == expected
+    assert supervisor_service.executor_cleanup_verified(status) is False
+    assert sweep["state"] != "clean"
+
+
+def test_executor_sweep_exception_is_recorded_as_failed(monkeypatch, tmp_path: Path) -> None:
+    process = _Process()
+    monkeypatch.setattr("lh_harness.supervisor.service.subprocess.Popen", lambda *args, **kwargs: process)
+    monkeypatch.setattr("lh_harness.supervisor.service.os.killpg", lambda *args, **kwargs: None)
+
+    def exploding_sweep(*, wait_seconds: float = 30.0, on_result=None):
+        raise RuntimeError("sweep helper exploded")
+
+    monkeypatch.setattr("lh_harness.role_isolation.sweep_after_worker_exit", exploding_sweep)
+    supervisor = RunSupervisor(tmp_path / "runs", workspace_root=tmp_path / "workspace")
+    created = supervisor.create_run(task="sweep blows up")
+
+    supervisor.stop(created["id"])
+    status = supervisor.status(created["id"])
+    assert status["executor_sweep"]["state"] == "failed"
+    assert supervisor_service.executor_cleanup_verified(status) is False
+
+
+def test_executor_sweep_without_configured_executor_user_is_not_a_sweep(monkeypatch, tmp_path: Path) -> None:
+    process = _Process()
+    monkeypatch.setattr("lh_harness.supervisor.service.subprocess.Popen", lambda *args, **kwargs: process)
+    monkeypatch.setattr("lh_harness.supervisor.service.os.killpg", lambda *args, **kwargs: None)
+    monkeypatch.setattr("lh_harness.role_isolation.sweep_after_worker_exit", lambda **kwargs: None)
+    supervisor = RunSupervisor(tmp_path / "runs", workspace_root=tmp_path / "workspace")
+    created = supervisor.create_run(task="no executor user")
+
+    supervisor.stop(created["id"])
+    status = supervisor.status(created["id"])
+    assert status["executor_sweep"]["state"] == "not_configured"
+
+
+def test_executor_cleanup_verified_requires_a_clean_sweep(tmp_path: Path) -> None:
+    assert supervisor_service.executor_cleanup_verified({"executor_sweep": {"state": "clean"}}) is True
+    for state in ("pending", "survivors", "unknown", "failed", "not_configured"):
+        assert supervisor_service.executor_cleanup_verified({"executor_sweep": {"state": state}}) is False
+    assert supervisor_service.executor_cleanup_verified({}) is False

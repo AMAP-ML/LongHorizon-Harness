@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 import os
 import posixpath
@@ -10,7 +11,9 @@ import uuid
 from collections.abc import Callable
 from pathlib import PurePath
 
+from .. import role_isolation
 from ..credential_mask import mask_credentials
+from ..mcp_profiles import gateway_key_scrub_needed, scrub_foreign_gateway_keys
 from ..environment.base import Environment
 from ..environment.remote_files import write_remote_text
 from ..episode_stats import summarize_episode
@@ -51,8 +54,8 @@ def _stall_window(budget: EpisodeBudget) -> float | None:
     return float(min(DEFAULT_STALL_SECONDS_CAP, max(DEFAULT_STALL_SECONDS_FLOOR, quarter)))
 
 
-def _env_supports_stall_watchdog(env: Environment) -> bool:
-    """True when this Environment's exec accepts no_output_stall_seconds."""
+def _env_exec_accepts(env: Environment, name: str) -> bool:
+    """True when this Environment's exec accepts the keyword ``name``."""
     exec_fn = getattr(env, "exec", None)
     if exec_fn is None:
         return False
@@ -60,7 +63,12 @@ def _env_supports_stall_watchdog(env: Environment) -> bool:
         params = inspect.signature(exec_fn).parameters
     except (TypeError, ValueError):
         return False
-    return "no_output_stall_seconds" in params
+    return name in params
+
+
+def _env_supports_stall_watchdog(env: Environment) -> bool:
+    """True when this Environment's exec accepts no_output_stall_seconds."""
+    return _env_exec_accepts(env, "no_output_stall_seconds")
 
 _SECRET_NAME = r"(?:API[_-]?KEY|AUTH[_-]?TOKEN|ACCESS[_-]?TOKEN|SECRET|PASSWORD|TOKEN)"
 _SECRET_VALUE = r"(?:'[^']*'|\"[^\"]*\"|\S+)"
@@ -104,6 +112,10 @@ class CommandAgentAdapter:
         self.visible_output_parser = visible_output_parser
         self.hidden_paths = tuple(hidden_paths)
 
+    async def prepare_executor_files(self, isolation) -> None:
+        """Hook: copy role files the executor user must read into its directory."""
+        return None
+
     def episode_env(self, label: str) -> dict[str, str]:
         """Extra env for one episode's agent process, keyed off the round/role label.
 
@@ -120,16 +132,47 @@ class CommandAgentAdapter:
         live_trajectory_path: str | None = None,
     ) -> EpisodeResult:
         start = time.monotonic()
+        role = getattr(self, "role", None)
+        # Executor-user isolation (opt-in, LH_HARNESS_EXECUTOR_USER).  A
+        # workspace-writing role starts as the executor user after a sweep of
+        # that user's processes; every other role (manager, auditor, final
+        # response) starts only after the same sweep, so nothing the executor
+        # left behind -- a ``setsid`` child included -- runs alongside it.
+        isolation = role_isolation.current()
+        run_as = None
+        if isolation is not None:
+            if role_isolation.is_workspace_writer_role(role):
+                if not _env_exec_accepts(env, "run_as"):
+                    raise role_isolation.ExecutorIsolationError(
+                        f"{type(env).__name__}.exec cannot start a process as another user"
+                    )
+                await asyncio.to_thread(isolation.prepare_executor_episode)
+                await self.prepare_executor_files(isolation)
+                run_as = isolation.identity
+            else:
+                if await asyncio.to_thread(isolation.sweep):
+                    raise role_isolation.ExecutorIsolationError(
+                        "executor processes survived the sweep; refusing to start a "
+                        f"{role or 'non-executor'} episode"
+                    )
         # Never reuse one global prompt.md. A run owns its prompt directory and
         # every role episode gets a distinct filename, so concurrent harnesses
         # (and future concurrent roles within one harness) cannot overwrite the
         # input while an agent CLI is still reading it.
         label = _episode_prompt_label(live_trajectory_path)
-        prompt_path = posixpath.join(
-            self.prompt_dir,
-            f"{label}_{uuid.uuid4().hex[:12]}.md",
-        )
-        await write_remote_text(env, prompt_path, prompt + _hidden_paths_notice(self.hidden_paths))
+        prompt_name = f"{label}_{uuid.uuid4().hex[:12]}.md"
+        prompt_text = prompt + _hidden_paths_notice(self.hidden_paths)
+        if run_as is not None:
+            # The run's prompt directory is private to the harness; the
+            # executor user's copy is written BY that user into its own
+            # per-run directory.
+            prompt_path = isolation.executor_path("prompts", prompt_name)
+            await asyncio.to_thread(
+                isolation.write_as_executor, prompt_path, prompt_text.encode("utf-8")
+            )
+        else:
+            prompt_path = posixpath.join(self.prompt_dir, prompt_name)
+            await write_remote_text(env, prompt_path, prompt_text)
         # Substituted by explicit replace, not str.format: templates embed literal
         # braces (e.g. Codex passes inline-TOML `-c` overrides) that format() would
         # try to interpret as placeholders.
@@ -159,6 +202,17 @@ class CommandAgentAdapter:
         }
         if stall_window is not None and _env_supports_stall_watchdog(env):
             exec_kwargs["no_output_stall_seconds"] = stall_window
+        if run_as is not None:
+            exec_kwargs["run_as"] = run_as
+            exec_kwargs["child_env"] = isolation.child_env(role)
+        elif gateway_key_scrub_needed(os.environ) and _env_exec_accepts(env, "child_env"):
+            # Another role's LH_HARNESS_MCP_GATEWAY_KEY_<ROLE> never reaches
+            # this role's child, and neither does the shared key once this
+            # role's own override is selected (the shared key may be another
+            # role's credential).  (An environment wrapper that builds its own
+            # child env -- the auditor's -- does not accept child_env here and
+            # starts from scratch anyway.)
+            exec_kwargs["child_env"] = scrub_foreign_gateway_keys(os.environ, role)
         result = await env.exec(command, **exec_kwargs)  # type: ignore[arg-type]
         # easybutt0n-415: mask the child's output at the source, before any
         # field of the EpisodeResult is derived from it.  Two layers, in this

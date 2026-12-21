@@ -124,6 +124,27 @@ def test_env_var_name_prefixes_do_not_partially_match():
     assert "visible123" in redact_text(text)
 
 
+def test_custom_role_gateway_key_assignment_is_masked():
+    # LH_HARNESS_MCP_GATEWAY_KEY_<ROLE> is open-ended: internal roles beyond
+    # the known list get their own variable, and a child that prints it must
+    # not persist it.  The role name here is deliberately not in SECRET_ENV_VAR_NAMES.
+    name = "LH_HARNESS_MCP_GATEWAY_KEY_SECURITY_AUDITOR"
+    assert name not in SECRET_ENV_VAR_NAMES
+    value = "custom-role-gateway-key-placeholder-value"
+    for text in (
+        f"{name}={value}",
+        f"export {name}='{value}'",
+        f'{name}: "{value}"',
+    ):
+        out = redact_text(text)
+        assert value not in out, text
+        assert REDACTED in out
+    # The boundary rule still holds: a name that merely contains the prefix
+    # mid-word is not a gateway key assignment.
+    text = "MY_LH_HARNESS_MCP_GATEWAY_KEY_SECURITY_AUDITOR=visible123"
+    assert "visible123" in redact_text(text)
+
+
 def test_redaction_is_idempotent():
     once = redact_text(f"key {FAKE_ANTHROPIC_KEY} and password=hunter2x")
     assert redact_text(once) == once

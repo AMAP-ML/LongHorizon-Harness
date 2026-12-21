@@ -1686,7 +1686,13 @@ class RunSupervisor:
                 os.kill(pid, sig)
             else:
                 os.killpg(pgid, sig)
+            _sweep_executor_user_after_exit(run_id, bus)
         except ProcessLookupError:
+            # The worker vanished before the signal landed.  It never ran its
+            # own cleanup, so its executor user is swept here, not skipped.
+            # ``reconcile_unavailable`` merges into the status, so the sweep
+            # record it carries survives the terminal write.
+            _sweep_executor_user_after_exit(run_id, bus)
             return reconcile_unavailable("worker is no longer running")
         except PermissionError:
             bus.receipt(command, "failed", message="permission denied")
@@ -1754,6 +1760,14 @@ class RunSupervisor:
             process = self._processes.get(run_id)
             returncode = process.poll() if process is not None else None
             if process is not None and returncode is not None:
+                # The worker is gone.  A worker that died abruptly never swept
+                # its executor user, so the sweep is started here and its
+                # record folded into the terminal transition below (one write).
+                sweep_record = _sweep_executor_user_after_exit(run_id, bus, defer_record=True)
+                reported = bus.read_status().get("executor_sweep")
+                if reported is not None:
+                    # The sweep thread already reported; keep its outcome.
+                    sweep_record = reported
                 report = _read_json(self._run_logs_dir(run_id) / "report.json")
                 requested_action = str(status.get("requested_action") or "")
                 lifecycle, report_status = _terminal_status_for_exit(
@@ -1768,6 +1782,7 @@ class RunSupervisor:
                     lifecycle = existing_lifecycle
                 next_status = {
                     **status,
+                    **({"executor_sweep": sweep_record} if sweep_record is not None else {}),
                     "status": lifecycle,
                     "report_status": report_status or None,
                     "exit_code": returncode,
@@ -1823,6 +1838,12 @@ class RunSupervisor:
                 # Reconcile an exited worker from its durable report.  Without a
                 # process handle we cannot obtain an exit code, so a missing
                 # report is still a failure (never an implicit completion).
+                # The worker is gone and never swept its executor user: start
+                # the sweep here and fold its record into the reconciliation.
+                sweep_record = _sweep_executor_user_after_exit(run_id, bus, defer_record=True)
+                reported = bus.read_status().get("executor_sweep")
+                if reported is not None:
+                    sweep_record = reported
                 report = _read_json(self._run_logs_dir(run_id) / "report.json")
                 requested_action = str(status.get("requested_action") or "")
                 lifecycle, report_status = _terminal_status_for_exit(
@@ -1833,6 +1854,7 @@ class RunSupervisor:
                 next_status = lifecycle
                 status = {
                     **status,
+                    **({"executor_sweep": sweep_record} if sweep_record is not None else {}),
                     "report_status": report_status or None,
                     "exit_code": status.get("exit_code"),
                     "finished_at": status.get("finished_at") or time.time(),
@@ -3340,10 +3362,13 @@ class RunSupervisor:
                     os.kill(owner_pid, sig)
                 else:
                     os.killpg(pgid, sig)
+                _sweep_executor_user_after_exit(run_id, bus)
             except ProcessLookupError:
                 # The signal raced with process exit.  Do not leave a durable
                 # ``stopping`` state behind: reconcile from the final report,
                 # or record a crash when the worker vanished without one.
+                # The worker never ran its own cleanup, so its executor user
+                # is swept here too; the outcome rides along in the status.
                 report = _read_json(self._run_logs_dir(run_id) / "report.json")
                 lifecycle, report_status = _terminal_status_for_exit(
                     report=report,
@@ -3360,6 +3385,7 @@ class RunSupervisor:
                         **({"failure_reason": reason} if lifecycle == "failed" else {}),
                     }
                 )
+                sweep = _sweep_executor_user_after_exit(run_id, bus)
                 if lifecycle == "failed" and not report:
                     self._persist_failure_report(
                         run_id,
@@ -3368,7 +3394,12 @@ class RunSupervisor:
                         reason=reason,
                         report=report,
                     )
-                bus.receipt(command, "rejected", message=reason, result={"status": lifecycle})
+                bus.receipt(
+                    command,
+                    "rejected",
+                    message=reason if executor_cleanup_verified(bus.read_status()) else f"{reason}; executor cleanup not verified",
+                    result={"status": lifecycle, "executor_sweep": sweep.get("state")},
+                )
                 raise ValueError("worker is no longer running") from None
             except PermissionError:
                 # Permission failures mean the worker may still be active.  A
@@ -3863,3 +3894,80 @@ class RunSupervisor:
 
     def command_receipt(self, run_id: str, command_id: str) -> dict[str, Any] | None:
         return self._bus(run_id).receipt_for(command_id)
+
+
+def executor_cleanup_verified(status: dict[str, Any]) -> bool:
+    """True only when the executor-user sweep after a worker exit proved zero.
+
+    Every other recorded state -- ``pending``, ``survivors``, ``unknown``,
+    ``failed``, ``timeout``, ``unavailable``, ``not_configured`` -- or no
+    record at all means the cleanup is not verified.
+    """
+    sweep = status.get("executor_sweep")
+    return isinstance(sweep, dict) and sweep.get("state") == "clean"
+
+
+def _sweep_executor_user_after_exit(run_id: str, bus: ControlBus, *, defer_record: bool = False) -> dict[str, Any]:
+    """Sweep the executor user once a worker's disappearance is detected.
+
+    A worker killed with SIGKILL cannot sweep for itself, a process its
+    executor detached with ``setsid`` is outside the signalled group, and a
+    worker that was already dead never ran its own cleanup.  The sweep waits
+    until no worker holds the executor-user lock, so it never touches the
+    executor of a worker that is still running.
+
+    The outcome is recorded under ``executor_sweep`` in the run status rather
+    than swallowed: ``pending`` until the sweep thread reports, then
+    ``clean`` / ``survivors`` / ``unknown`` / ``failed`` / ``timeout`` /
+    ``unavailable``; ``not_configured`` when there is no executor user to
+    sweep; ``failed`` when the sweep could not even be started.  Only
+    ``clean`` is a completed cleanup (:func:`executor_cleanup_verified`).
+    A sweep already recorded for this run is not started again.
+
+    The record is returned for the caller to fold into a status write it is
+    about to make anyway; with ``defer_record`` the caller MUST write it
+    (``_refresh`` folds it into its single terminal transition so a dead
+    reconcile stays one durable write).  The sweep thread's own outcome is
+    always written by ``record_outcome``.
+    """
+    recorded = bus.read_status().get("executor_sweep")
+    if recorded is not None:
+        return recorded
+
+    def record_outcome(state: str, remaining: int | None = None) -> None:
+        outcome: dict[str, Any] = {"state": state, "finished_at": time.time()}
+        if remaining is not None:
+            outcome["remaining"] = remaining
+        if state == "survivors":
+            logger.error(
+                "executor sweep for run %s left %d process(es) of the executor user",
+                run_id,
+                remaining or 0,
+            )
+        elif state != "clean":
+            logger.error("executor sweep for run %s ended %s (cleanup not verified)", run_id, state)
+        bus.update_status(
+            lambda value: {**value, "executor_sweep": {**value.get("executor_sweep", {}), **outcome}}
+        )
+
+    def write(record: dict[str, Any]) -> None:
+        bus.update_status(lambda value: {**value, "executor_sweep": record})
+
+    # ``pending`` goes down first so a sweep whose thread reports before this
+    # function returns never has its outcome overwritten by a later write.
+    record: dict[str, Any] = {"state": "pending", "started_at": time.time()}
+    if not defer_record:
+        write(record)
+    try:
+        from ..role_isolation import sweep_after_worker_exit
+
+        thread = sweep_after_worker_exit(on_result=record_outcome)
+    except Exception as exc:  # noqa: BLE001 - recorded, not raised into lifecycle reconciliation
+        logger.error("executor sweep for run %s could not be started: %s", run_id, type(exc).__name__)
+        record = {"state": "failed", "error": type(exc).__name__, "started_at": time.time()}
+    else:
+        if thread is None:
+            record = {"state": "not_configured", "started_at": time.time()}
+    if not defer_record and record["state"] != "pending":
+        write(record)
+    return record
