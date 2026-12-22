@@ -14,6 +14,9 @@ from lh_harness.role_prompts import (
     build_role_executor_prompt,
     build_role_final_response_prompt,
     build_role_manager_prompt,
+    extract_role_manager_plan_text,
+    extract_role_task_contract,
+    extract_role_task_state,
     parse_role_manager_next_step,
 )
 from lh_harness.types import ManagedRound
@@ -114,10 +117,26 @@ def test_manager_route_rejects_undelimited_suffix() -> None:
         ("`Next: done`", MANAGER_NEXT_DONE),
         ("`Next: blockedTask:` waiting on credentials", MANAGER_NEXT_BLOCKED),
         ("下一步: cli任务 Task: 只读诊断", MANAGER_NEXT_CLI),
+        ("**下一步：** CLI任务", MANAGER_NEXT_CLI),
+        ("**下一步:** GUI任务", MANAGER_NEXT_GUI),
+        ("**Next:** cli", MANAGER_NEXT_CLI),
     ],
 )
 def test_manager_route_accepts_markdown_and_same_line_task(line: str, expected: str) -> None:
     assert parse_role_manager_next_step(line) == expected
+
+
+def test_bold_closing_marker_bounds_task_state_and_contract() -> None:
+    state = extract_role_task_state("当前任务状态：进行中\n**下一步：** CLI任务")
+    contract = extract_role_task_contract("任务契约：交付 X\n**下一步：** CLI任务")
+
+    assert state == "当前任务状态：进行中"
+    assert contract == "任务契约：交付 X"
+
+    plan = extract_role_manager_plan_text(
+        "thinking\n当前任务状态：进行中\n**下一步：** CLI任务"
+    )
+    assert plan == "当前任务状态：进行中\n**下一步：** CLI任务"
 
 
 @pytest.mark.parametrize("language", ["en", "zh"])

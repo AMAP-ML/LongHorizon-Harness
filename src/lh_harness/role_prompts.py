@@ -505,6 +505,7 @@ def _normalize_manager_route_line(line: str) -> str:
     normalized = (
         line.strip()
         .replace("`", "")
+        .replace("**", "")
         .strip("*")
         .replace(" ", "")
         .replace("　", "")
@@ -583,7 +584,7 @@ def extract_role_manager_answer_choices(plan_text: str) -> list[str]:
 
 
 _MANAGER_ROUTE_LINE_RE = re.compile(
-    r"(?im)^\s*(?:\*\*)?\s*(?:下一步\s*[:：]\s*(?:GUI任务|CLI任务|请示用户|请示|询问用户|完成|阻塞)|next\s*:\s*(?:gui|cli|ask|done|complete|blocked))"
+    r"(?im)^\s*(?:\*\*)?\s*(?:下一步\s*[:：]\s*(?:\*\*)?\s*(?:GUI任务|CLI任务|请示用户|请示|询问用户|完成|阻塞)|next\s*:\s*(?:\*\*)?\s*(?:gui|cli|ask|done|complete|blocked))"
 )
 
 
@@ -617,16 +618,16 @@ def extract_role_manager_plan_text(text: str) -> str:
 _TASK_STATE_HEADER_RE = re.compile(r"(?im)^\s*(?:\*\*)?\s*(?:当前任务状态|current\s+task\s+state)\s*[:：]")
 _TASK_STATE_BOUNDARY_RE = re.compile(
     r"(?im)^\s*(?:\*\*)?\s*(?:任务契约|task\s+contract|依赖判断|dependency\s+assessment"
-    r"|下一步\s*[:：]\s*(?:GUI任务|CLI任务|请示用户|请示|询问用户|完成|阻塞)"
-    r"|next\s*:\s*(?:gui|cli|ask|done|complete|blocked))"
+    r"|下一步\s*[:：]\s*(?:\*\*)?\s*(?:GUI任务|CLI任务|请示用户|请示|询问用户|完成|阻塞)"
+    r"|next\s*:\s*(?:\*\*)?\s*(?:gui|cli|ask|done|complete|blocked))"
 )
 _TASK_CONTRACT_HEADER_RE = re.compile(
     r"(?im)^\s*(?:\*\*)?\s*(?:任务契约|任务语义合同|task\s+contract)\s*[:：]"
 )
 _TASK_CONTRACT_BOUNDARY_RE = re.compile(
     r"(?im)^\s*(?:\*\*)?\s*(?:依赖判断|dependency\s+assessment"
-    r"|下一步\s*[:：]\s*(?:GUI任务|CLI任务|请示用户|请示|询问用户|完成|阻塞)"
-    r"|next\s*:\s*(?:gui|cli|ask|done|complete|blocked))"
+    r"|下一步\s*[:：]\s*(?:\*\*)?\s*(?:GUI任务|CLI任务|请示用户|请示|询问用户|完成|阻塞)"
+    r"|next\s*:\s*(?:\*\*)?\s*(?:gui|cli|ask|done|complete|blocked))"
 )
 _RELATED_REPORT_SECTION_RE = re.compile(
     r"(?ims)^\s*(?:\*\*)?\s*(?:相关(?:审计报告|已审计状态)|related\s+(?:audit\s+reports|audited\s+state))\s*[:：]\s*(.*?)(?=^\s*(?:\*\*)?\s*(?:边界|任务|验收标准|下一步|boundaries|task|acceptance\s+criteria|next)\s*[:：]|\Z)"
