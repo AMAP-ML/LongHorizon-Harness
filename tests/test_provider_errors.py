@@ -1,5 +1,7 @@
 """Classification boundaries for terminal agent-CLI failures."""
 
+import pytest
+
 from lh_harness.provider_errors import classify_agent_runtime_failure
 from lh_harness.types import EpisodeResult
 
@@ -139,3 +141,39 @@ def test_guard_rejection_does_not_hide_agent_error_records():
     failure = classify_agent_runtime_failure(result)
     assert failure is not None
     assert failure.abort_reason == "provider_provider_error"
+
+
+@pytest.mark.parametrize(
+    ("message", "kind"),
+    [
+        ("Your workspace is out of credits. Add credits to continue.", "quota"),
+        ("You exceeded your current quota, please check your plan and billing details.", "quota"),
+        (
+            '{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}',
+            "authentication",
+        ),
+        ("API Error: authentication_error", "authentication"),
+        ("Invalid API key provided for model gpt-5", "authentication"),
+        ("You exceeded your current quota for model gpt-5, which is not available.", "quota"),
+        ("Error: config file not found. Using model gpt-5", "provider_error"),
+        ("The model gpt-5.1 does not exist", "model_unavailable"),
+    ],
+)
+def test_common_provider_messages_get_a_specific_kind(message, kind):
+    failure = classify_agent_runtime_failure(EpisodeResult(status="error", error=message))
+
+    assert failure is not None
+    assert failure.kind == kind
+
+
+def test_separate_messages_are_not_combined_into_a_model_failure():
+    result = EpisodeResult(
+        status="error",
+        error="config file not found",
+        metadata={"stderr_tail": "using model gpt-5"},
+    )
+
+    failure = classify_agent_runtime_failure(result)
+
+    assert failure is not None
+    assert failure.kind == "provider_error"

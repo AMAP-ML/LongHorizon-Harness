@@ -31,33 +31,34 @@ class AgentRuntimeFailure:
 
 _CLASSIFIERS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
-        "model_unavailable",
-        re.compile(
-            r"(?:model.{0,80}(?:not supported|unsupported|not found|does not exist|unavailable|invalid|not available|access denied|no access)|"
-            r"(?:not supported|unsupported|not found|does not exist|unavailable|invalid).{0,80}model|"
-            r"模型.{0,40}(?:不支持|不存在|不可用|无权限|无访问权限|无效))",
-            re.I | re.S,
-        ),
-        "模型不可用",
-    ),
-    (
         "authentication",
         re.compile(
-            r"(?:\b401\b|unauthori[sz]ed|not logged in|login required|authentication (?:failed|required)|"
-            r"invalid (?:api[ _-]?key|auth|token)|missing (?:api[ _-]?key|auth|token)|oauth.{0,40}(?:expired|invalid)|"
+            r"(?:\b401\b|unauthori[sz]ed|not logged in|login required|authentication (?:failed|required)|authentication_error|"
+            r"invalid (?:x-api-key|api[ _-]?key|auth|token)|missing (?:api[ _-]?key|auth|token)|oauth.{0,40}(?:expired|invalid)|"
             r"(?:无效|缺少|过期).{0,16}(?:api\s*key|密钥|令牌|凭据)|未登录|需要登录|请.{0,8}登录)",
-            re.I | re.S,
+            re.I,
         ),
         "Provider 登录或凭据无效",
     ),
     (
         "quota",
         re.compile(
-            r"(?:insufficient[_ -]?quota|quota exceeded|credit balance|billing.{0,40}(?:required|disabled|limit)|"
+            r"(?:insufficient[_ -]?quota|quota exceeded|exceeded your (?:current )?quota|out of credits|"
+            r"add credits to continue|credit balance|billing.{0,40}(?:required|disabled|limit)|"
             r"spend limit|usage limit|额度(?:不足|已用尽|超限)|计费.{0,20}(?:限制|禁用))",
-            re.I | re.S,
+            re.I,
         ),
         "Provider 额度或计费限制",
+    ),
+    (
+        "model_unavailable",
+        re.compile(
+            r"(?:model(?:(?!\.\s).){0,80}(?:not supported|unsupported|not found|does not exist|unavailable|invalid|not available|access denied|no access)|"
+            r"(?:not supported|unsupported|not found|does not exist|unavailable|invalid)(?:(?!\.\s).){0,80}model|"
+            r"模型.{0,40}(?:不支持|不存在|不可用|无权限|无访问权限|无效))",
+            re.I,
+        ),
+        "模型不可用",
     ),
     (
         "rate_limit",
