@@ -197,7 +197,8 @@ function inferStatus(
   explicit: unknown,
   event: EventEnvelope | undefined,
 ): StatusState {
-  const explicitState = stageState(statusObjectValue(explicit).status);
+  const explicitInfo = statusObjectValue(explicit);
+  const explicitState = stageState(explicitInfo.status);
   const runTerminal = isTerminalRun(snapshot.run.status);
   // A persisted round file is itself the evidence for the record marker. Do
   // this before terminal handling; otherwise a successful round with no
@@ -205,10 +206,10 @@ function inferStatus(
   if (key === 'record' && round.in_progress === false) return 'done';
   // A terminal run/round is an authoritative boundary. A stale *_start event
   // must not keep a role looking active after its persisted output was saved.
-  // Preserve an explicit failure/block only when it carries real evidence;
-  // otherwise map an unfinished stage to the terminal outcome.
+  // Preserve explicit terminal role statuses; map only evidenced unfinished
+  // stages to the terminal run outcome.
   if (runTerminal) {
-    if (explicitState === 'failed' || explicitState === 'blocked') return explicitState;
+    if (explicitState === 'failed' || explicitState === 'blocked' || explicitState === 'cancelled' || explicitState === 'skipped') return explicitState;
     if (explicitState === 'done') return 'done';
     const terminalEvidence = fullText(
       key === 'manager' ? round.plan_text || round.next_step
@@ -219,13 +220,17 @@ function inferStatus(
     );
     if (terminalEvidence) return 'done';
     const eventState = stageState(event?.status) || stageState(event?.type?.split('.').at(-1));
-    if (eventState === 'done') return 'done';
-    if (eventState === 'active' || eventState === 'stopping' || activeRoleMatches(snapshot.active_role, key)) {
+    if (eventState === 'done' || eventState === 'skipped' || eventState === 'failed' || eventState === 'blocked' || eventState === 'cancelled') return eventState;
+    if (eventState === 'active' || eventState === 'stopping' || (snapshot.active_round === round.round_index && activeRoleMatches(snapshot.active_role, key))) {
       if (snapshot.run.status === 'failed') return 'failed';
       if (snapshot.run.status === 'blocked' || snapshot.run.status === 'incomplete') return 'blocked';
       if (STOPPING_VALUES.has(normalized(snapshot.run.status))) return 'stopping';
       return 'cancelled';
     }
+    // A planned role can be present in the pipeline even when the previous
+    // role ended the run before it started. Do not copy the run's terminal
+    // outcome onto a stage without evidence of invocation.
+    if (key !== 'record' && !event && !explicitState && !explicitInfo.error && !roleListed(round, key)) return 'skipped';
     if (snapshot.run.status === 'failed') return 'failed';
     if (snapshot.run.status === 'blocked' || snapshot.run.status === 'incomplete') return 'blocked';
     if (STOPPING_VALUES.has(normalized(snapshot.run.status))) return 'stopping';
