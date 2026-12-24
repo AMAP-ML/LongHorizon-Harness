@@ -856,6 +856,101 @@ test('planned but never-started terminal stages are explicit skipped evidence', 
   assert.equal(view.progress.ratio, 1);
 });
 
+test('terminal executor failures do not mark an uninvoked auditor as failed', () => {
+  for (const runStatus of ['failed', 'blocked', 'incomplete', 'cancelled'] as const) {
+    const base = snapshot('executor-terminal');
+    const status = runStatus === 'incomplete' ? 'blocked' : runStatus;
+    const view = projectStatus({
+      ...base,
+      run: { ...base.run, status: runStatus },
+      rounds: [{
+        round_index: 1,
+        in_progress: false,
+        next_step: 'cli',
+        plan_text: 'Execute the task',
+        manager_status: { status: 'completed' },
+        executor_status: { status, error: 'Provider stopped' },
+        ...(status === 'cancelled' ? { executor_output: 'Partial output' } : {}),
+        auditor_status: {},
+      }],
+    });
+    const stages = view.rounds[0].stages;
+    assert.deepEqual(stages.map(({ key, status }) => [key, status]), [
+      ['manager', 'done'], ['executor', status], ['auditor', 'skipped'], ['record', 'done'],
+    ], runStatus);
+    assert.equal(view.rounds[0].status, status);
+    assert.equal(view.roles.find((role) => role.key === 'auditor')?.status, 'skipped');
+    assert.equal(stages.find((stage) => stage.key === 'auditor')?.summary, 'Auditor was not invoked in this round.');
+    assert.equal(view.progress.total, 2);
+  }
+});
+
+test('a terminal run preserves evidence that a role actually started', () => {
+  const base = snapshot('executor-cancelled', [
+    { ...event('executor-start', 1, 'executor-cancelled', 'round.executor.started'), role: 'executor' },
+  ]);
+  const view = projectStatus({
+    ...base,
+    run: { ...base.run, status: 'cancelled' },
+    rounds: [{ round_index: 1, in_progress: false, next_step: 'cli', plan_text: 'Execute the task' }],
+  });
+  assert.equal(view.stages.find((stage) => stage.key === 'executor')?.status, 'cancelled');
+  assert.equal(view.stages.find((stage) => stage.key === 'auditor')?.status, 'skipped');
+});
+
+test('a terminal active role is evidence only for its own round', () => {
+  const base = snapshot('legacy-two-rounds');
+  const view = projectStatus({
+    ...base,
+    run: { ...base.run, status: 'failed' },
+    active_round: 2,
+    active_role: 'executor',
+    rounds: [
+      { round_index: 1, in_progress: false, next_step: 'cli', plan_text: 'Old plan' },
+      { round_index: 2, in_progress: true, next_step: 'cli', plan_text: 'New plan' },
+    ],
+  });
+  assert.equal(view.rounds[0].stages.find((stage) => stage.key === 'executor')?.status, 'skipped');
+  assert.equal(view.rounds[1].stages.find((stage) => stage.key === 'executor')?.status, 'failed');
+});
+
+test('terminal projections retain explicit skipped status and saved trajectories', () => {
+  const base = snapshot('legacy-executor');
+  const view = projectStatus({
+    ...base,
+    run: { ...base.run, status: 'failed' },
+    rounds: [{
+      round_index: 1,
+      in_progress: false,
+      next_step: 'gui',
+      plan_text: 'Execute the task',
+      roles: ['manager', 'executor'],
+      auditor_status: { status: 'skipped' },
+    }],
+  });
+  assert.equal(view.stages.find((stage) => stage.key === 'executor')?.status, 'failed');
+  assert.equal(view.stages.find((stage) => stage.key === 'auditor')?.status, 'skipped');
+});
+
+test('terminal projections retain error-only status and explicit skipped events', () => {
+  const base = snapshot('legacy-status', [
+    { ...event('auditor-skip', 1, 'legacy-status', 'round.auditor.skipped'), role: 'auditor', status: 'skipped' },
+  ]);
+  const view = projectStatus({
+    ...base,
+    run: { ...base.run, status: 'failed' },
+    rounds: [{
+      round_index: 1,
+      in_progress: false,
+      next_step: 'cli',
+      plan_text: 'Execute the task',
+      executor_status: { error: 'Provider stopped' },
+    }],
+  });
+  assert.equal(view.stages.find((stage) => stage.key === 'executor')?.status, 'failed');
+  assert.equal(view.stages.find((stage) => stage.key === 'auditor')?.status, 'skipped');
+});
+
 test('a stopping lifecycle does not leave stale roles looking active', () => {
   const base = snapshot('run-stop', [
     { ...event('manager-start', 10, 'run-stop', 'round.manager.started'), role: 'manager' },
